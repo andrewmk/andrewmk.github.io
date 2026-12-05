@@ -1,0 +1,863 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Christmas Snow Globe</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { overflow: hidden; background: #0b0b1e; font-family: 'Georgia', serif; }
+        canvas { display: block; }
+        #info {
+            position: absolute;
+            top: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            color: #e8d5b7;
+            font-size: 14px;
+            text-align: center;
+            opacity: 0.7;
+            pointer-events: none;
+            text-shadow: 0 0 10px rgba(255, 200, 100, 0.5);
+        }
+        #title {
+            position: absolute;
+            bottom: 30px;
+            left: 50%;
+            transform: translateX(-50%);
+            color: #ffd700;
+            font-size: 22px;
+            letter-spacing: 3px;
+            opacity: 0.8;
+            pointer-events: none;
+            text-shadow: 0 0 20px rgba(255, 215, 0, 0.6);
+        }
+    </style>
+</head>
+<body>
+    <div id="info">🎄 Drag to rotate • Scroll to zoom 🎄</div>
+    <div id="title">✦ Merry Christmas ✦</div>
+
+    <script type="importmap">
+    {
+        "imports": {
+            "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+            "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+        }
+    }
+    </script>
+
+    <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+    // ============ SCENE SETUP ============
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0b0b1e);
+    scene.fog = new THREE.FogExp2(0x0b0b1e, 0.012);
+
+    const camera = new THREE.PerspectiveCamera(40, window.innerWidth / window.innerHeight, 0.1, 100);
+    camera.position.set(0, 3.5, 11);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.0;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    document.body.appendChild(renderer.domElement);
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.05;
+    controls.target.set(0, 1.5, 0);
+    controls.minDistance = 6;
+    controls.maxDistance = 20;
+    controls.maxPolarAngle = Math.PI * 0.75;
+
+    // ============ GLOBAL CONTAINER ============
+    const globe = new THREE.Group();
+    scene.add(globe);
+
+    const GLOBE_RADIUS = 4.5;
+    const GROUND_Y = -1.2;
+
+    // ============ SNOW GLOBE GLASS ============
+    const glassGeo = new THREE.SphereGeometry(GLOBE_RADIUS, 64, 64);
+    const glassMat = new THREE.MeshPhysicalMaterial({
+        color: 0xffffff,
+        metalness: 0.0,
+        roughness: 0.0,
+        transmission: 0.95,
+        thickness: 0.1,
+        transparent: true,
+        opacity: 0.15,
+        side: THREE.DoubleSide,
+        envMapIntensity: 0.5,
+        clearcoat: 1.0,
+        clearcoatRoughness: 0.0,
+    });
+    const glassSphere = new THREE.Mesh(glassGeo, glassMat);
+    glassSphere.position.y = 0.5;
+    globe.add(glassSphere);
+
+    // Glass highlight ring
+    const ringGeo = new THREE.TorusGeometry(GLOBE_RADIUS * 0.99, 0.04, 16, 64);
+    const ringMat = new THREE.MeshStandardMaterial({ color: 0xc0c0c0, metalness: 0.9, roughness: 0.2 });
+    const ring = new THREE.Mesh(ringGeo, ringMat);
+    ring.position.y = GROUND_Y;
+    ring.rotation.x = Math.PI / 2;
+    globe.add(ring);
+
+    // ============ GLOBE BASE ============
+    const baseGroup = new THREE.Group();
+    const baseMat = new THREE.MeshStandardMaterial({ color: 0x3d2215, roughness: 0.6, metalness: 0.1 });
+    const baseMat2 = new THREE.MeshStandardMaterial({ color: 0x5c3a1e, roughness: 0.5, metalness: 0.1 });
+
+    // Base bottom
+    const baseBottom = new THREE.Mesh(
+        new THREE.CylinderGeometry(3.2, 3.8, 0.8, 32),
+        baseMat
+    );
+    baseBottom.position.y = GROUND_Y - 0.6;
+    baseBottom.castShadow = true;
+    baseGroup.add(baseBottom);
+
+    // Base middle
+    const baseMid = new THREE.Mesh(
+        new THREE.CylinderGeometry(3.0, 3.2, 0.6, 32),
+        baseMat2
+    );
+    baseMid.position.y = GROUND_Y - 0.1;
+    baseMid.castShadow = true;
+    baseGroup.add(baseMid);
+
+    // Base top rim
+    const baseRim = new THREE.Mesh(
+        new THREE.TorusGeometry(3.0, 0.12, 12, 32),
+        new THREE.MeshStandardMaterial({ color: 0xb8860b, metalness: 0.8, roughness: 0.3 })
+    );
+    baseRim.position.y = GROUND_Y + 0.2;
+    baseRim.rotation.x = Math.PI / 2;
+    baseGroup.add(baseRim);
+
+    // Decorative gold band
+    const bandGeo = new THREE.CylinderGeometry(3.15, 3.35, 0.15, 32);
+    const bandMat = new THREE.MeshStandardMaterial({ color: 0xdaa520, metalness: 0.7, roughness: 0.3 });
+    const band = new THREE.Mesh(bandGeo, bandMat);
+    band.position.y = GROUND_Y - 0.35;
+    baseGroup.add(band);
+
+    globe.add(baseGroup);
+
+    // ============ GROUND (SNOW) ============
+    const groundGeo = new THREE.CircleGeometry(GLOBE_RADIUS * 0.95, 64);
+    const groundMat = new THREE.MeshStandardMaterial({ color: 0xf0f4ff, roughness: 0.8, metalness: 0.0 });
+    const ground = new THREE.Mesh(groundGeo, groundMat);
+    ground.rotation.x = -Math.PI / 2;
+    ground.position.y = GROUND_Y + 0.05;
+    ground.receiveShadow = true;
+    globe.add(ground);
+
+    // Snow mounds around edges
+    for (let i = 0; i < 20; i++) {
+        const angle = (i / 20) * Math.PI * 2;
+        const r = 3.2 + Math.random() * 0.8;
+        const mound = new THREE.Mesh(
+            new THREE.SphereGeometry(0.3 + Math.random() * 0.3, 8, 6),
+            groundMat
+        );
+        mound.position.set(Math.cos(angle) * r, GROUND_Y + 0.1, Math.sin(angle) * r);
+        mound.scale.y = 0.4;
+        mound.receiveShadow = true;
+        globe.add(mound);
+    }
+
+    // ============ CENTRAL SQUARE (COBBLESTONE) ============
+    const squareGeo = new THREE.CylinderGeometry(1.8, 1.8, 0.08, 8);
+    const squareMat = new THREE.MeshStandardMaterial({ color: 0x6b6b7b, roughness: 0.9, metalness: 0.05 });
+    const square = new THREE.Mesh(squareGeo, squareMat);
+    square.position.y = GROUND_Y + 0.09;
+    square.receiveShadow = true;
+    globe.add(square);
+
+    // Snow patches on the square
+    for (let i = 0; i < 12; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const r = Math.random() * 1.5;
+        const patch = new THREE.Mesh(
+            new THREE.CircleGeometry(0.15 + Math.random() * 0.2, 8),
+            new THREE.MeshStandardMaterial({ color: 0xe8ecf4, roughness: 0.9 })
+        );
+        patch.rotation.x = -Math.PI / 2;
+        patch.position.set(Math.cos(a) * r, GROUND_Y + 0.14, Math.sin(a) * r);
+        globe.add(patch);
+    }
+
+    // ============ CHRISTMAS TREE (CENTER) ============
+    const treeGroup = new THREE.Group();
+    treeGroup.position.y = GROUND_Y + 0.13;
+
+    // Trunk
+    const trunk = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.12, 0.18, 0.5, 8),
+        new THREE.MeshStandardMaterial({ color: 0x4a2c17, roughness: 0.9 })
+    );
+    trunk.position.y = 0.25;
+    trunk.castShadow = true;
+    treeGroup.add(trunk);
+
+    // Tree layers (4 cones)
+    const treeMat = new THREE.MeshStandardMaterial({ color: 0x1a5c2a, roughness: 0.8 });
+    const treeMat2 = new THREE.MeshStandardMaterial({ color: 0x1e6b30, roughness: 0.8 });
+
+    const layers = [
+        { radius: 0.9, height: 0.8, y: 0.7 },
+        { radius: 0.7, height: 0.7, y: 1.3 },
+        { radius: 0.5, height: 0.6, y: 1.8 },
+        { radius: 0.3, height: 0.5, y: 2.2 },
+    ];
+
+    layers.forEach((layer, i) => {
+        const cone = new THREE.Mesh(
+            new THREE.ConeGeometry(layer.radius, layer.height, 12),
+            i % 2 === 0 ? treeMat : treeMat2
+        );
+        cone.position.y = layer.y;
+        cone.castShadow = true;
+        treeGroup.add(cone);
+
+        // Snow on tree edges
+        const snowRing = new THREE.Mesh(
+            new THREE.TorusGeometry(layer.radius * 0.85, 0.04, 8, 16),
+            new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9 })
+        );
+        snowRing.position.y = layer.y - layer.height * 0.3;
+        snowRing.rotation.x = Math.PI / 2;
+        treeGroup.add(snowRing);
+    });
+
+    // Star on top
+    const starGeo = new THREE.OctahedronGeometry(0.15);
+    const starMat = new THREE.MeshStandardMaterial({
+        color: 0xffd700,
+        emissive: 0xffd700,
+        emissiveIntensity: 2.0,
+        metalness: 0.8,
+        roughness: 0.2
+    });
+    const star = new THREE.Mesh(starGeo, starMat);
+    star.position.y = 2.6;
+    treeGroup.add(star);
+
+    // Star light
+    const starLight = new THREE.PointLight(0xffd700, 2, 3);
+    starLight.position.y = 2.6;
+    treeGroup.add(starLight);
+
+    // Baubles on tree
+    const baubleColors = [0xff0000, 0xffd700, 0x0066ff, 0xff00ff, 0x00ff88, 0xff6600];
+    for (let i = 0; i < 35; i++) {
+        const layer = layers[Math.floor(Math.random() * 4)];
+        const angle = Math.random() * Math.PI * 2;
+        const r = layer.radius * (0.5 + Math.random() * 0.35);
+        const y = layer.y + (Math.random() - 0.5) * layer.height * 0.5;
+        const bauble = new THREE.Mesh(
+            new THREE.SphereGeometry(0.04 + Math.random() * 0.03, 8, 8),
+            new THREE.MeshStandardMaterial({
+                color: baubleColors[Math.floor(Math.random() * baubleColors.length)],
+                metalness: 0.6,
+                roughness: 0.2,
+                emissive: baubleColors[Math.floor(Math.random() * baubleColors.length)],
+                emissiveIntensity: 0.3
+            })
+        );
+        bauble.position.set(Math.cos(angle) * r, y, Math.sin(angle) * r);
+        treeGroup.add(bauble);
+    }
+
+    // String lights on tree (spiral)
+    const lightMat = new THREE.MeshStandardMaterial({ color: 0xffff00, emissive: 0xffff00, emissiveIntensity: 1.5 });
+    for (let i = 0; i < 25; i++) {
+        const t = i / 25;
+        const angle = t * Math.PI * 6;
+        const r = 0.8 * (1 - t * 0.6);
+        const y = 0.5 + t * 2.0;
+        const light = new THREE.Mesh(new THREE.SphereGeometry(0.025, 6, 6), lightMat);
+        light.position.set(Math.cos(angle) * r, y, Math.sin(angle) * r);
+        treeGroup.add(light);
+    }
+
+    globe.add(treeGroup);
+
+    // ============ PRESENTS AT TREE BASE ============
+    const presentColors = [0xcc0033, 0x0066cc, 0xffd700, 0x009944, 0xff6600, 0x9933cc];
+    const ribbonColors = [0xffd700, 0xffffff, 0xff0000, 0x00ff88];
+
+    for (let i = 0; i < 8; i++) {
+        const angle = (i / 8) * Math.PI * 2 + 0.3;
+        const r = 0.5 + Math.random() * 0.3;
+        const size = 0.15 + Math.random() * 0.15;
+
+        const present = new THREE.Group();
+        const box = new THREE.Mesh(
+            new THREE.BoxGeometry(size, size * 0.8, size),
+            new THREE.MeshStandardMaterial({ color: presentColors[i % presentColors.length], roughness: 0.6 })
+        );
+        box.position.y = size * 0.4;
+        box.castShadow = true;
+        present.add(box);
+
+        // Ribbon cross
+        const ribbonMat = new THREE.MeshStandardMaterial({
+            color: ribbonColors[i % ribbonColors.length],
+            roughness: 0.4,
+            metalness: 0.3
+        });
+        const ribbon1 = new THREE.Mesh(new THREE.BoxGeometry(size + 0.02, size * 0.82, 0.03), ribbonMat);
+        ribbon1.position.y = size * 0.4;
+        present.add(ribbon1);
+        const ribbon2 = new THREE.Mesh(new THREE.BoxGeometry(0.03, size * 0.82, size + 0.02), ribbonMat);
+        ribbon2.position.y = size * 0.4;
+        present.add(ribbon2);
+
+        // Bow
+        const bow = new THREE.Mesh(
+            new THREE.SphereGeometry(0.04, 6, 6),
+            ribbonMat
+        );
+        bow.position.y = size * 0.85;
+        present.add(bow);
+
+        present.position.set(Math.cos(angle) * r, 0, Math.sin(angle) * r);
+        present.rotation.y = Math.random() * Math.PI;
+        treeGroup.add(present);
+    }
+
+    // ============ HOUSES ============
+    const houseColors = [0x8B4513, 0xA0522D, 0xCD853F, 0x6B3A2A, 0x9B59B6, 0x3498DB, 0xE74C3C, 0x2ECC71];
+    const roofColors = [0x4a1a0a, 0x2c1810, 0x1a3a5c, 0x3d1f3d];
+
+    function createHouse(color, roofColor, scale = 1) {
+        const house = new THREE.Group();
+
+        // Main body
+        const bodyW = 0.7 * scale;
+        const bodyH = 0.6 * scale;
+        const bodyD = 0.6 * scale;
+        const body = new THREE.Mesh(
+            new THREE.BoxGeometry(bodyW, bodyH, bodyD),
+            new THREE.MeshStandardMaterial({ color, roughness: 0.8 })
+        );
+        body.position.y = bodyH / 2;
+        body.castShadow = true;
+        body.receiveShadow = true;
+        house.add(body);
+
+        // Roof
+        const roofGeo = new THREE.ConeGeometry(bodyW * 0.75, 0.4 * scale, 4);
+        const roof = new THREE.Mesh(roofGeo, new THREE.MeshStandardMaterial({ color: roofColor, roughness: 0.7 }));
+        roof.position.y = bodyH + 0.2 * scale;
+        roof.rotation.y = Math.PI / 4;
+        roof.castShadow = true;
+        house.add(roof);
+
+        // Snow on roof
+        const roofSnow = new THREE.Mesh(
+            new THREE.ConeGeometry(bodyW * 0.72, 0.35 * scale, 4),
+            new THREE.MeshStandardMaterial({ color: 0xf0f4ff, roughness: 0.9 })
+        );
+        roofSnow.position.y = bodyH + 0.28 * scale;
+        roofSnow.rotation.y = Math.PI / 4;
+        house.add(roofSnow);
+
+        // Door
+        const door = new THREE.Mesh(
+            new THREE.BoxGeometry(0.15 * scale, 0.25 * scale, 0.02),
+            new THREE.MeshStandardMaterial({ color: 0x2c1810, roughness: 0.9 })
+        );
+        door.position.set(0, 0.125 * scale, bodyD / 2 + 0.01);
+        house.add(door);
+
+        // Door arch (snow)
+        const doorArch = new THREE.Mesh(
+            new THREE.BoxGeometry(0.22 * scale, 0.04 * scale, 0.03),
+            new THREE.MeshStandardMaterial({ color: 0xf0f4ff, roughness: 0.9 })
+        );
+        doorArch.position.set(0, 0.27 * scale, bodyD / 2 + 0.01);
+        house.add(doorArch);
+
+        // Windows (glowing)
+        const windowMat = new THREE.MeshStandardMaterial({
+            color: 0xffcc44,
+            emissive: 0xffaa00,
+            emissiveIntensity: 0.8,
+            roughness: 0.3
+        });
+
+        // Front windows
+        [-1, 1].forEach(side => {
+            const win = new THREE.Mesh(
+                new THREE.BoxGeometry(0.12 * scale, 0.12 * scale, 0.02),
+                windowMat
+            );
+            win.position.set(side * 0.2 * scale, 0.35 * scale, bodyD / 2 + 0.01);
+            house.add(win);
+
+            // Window frame
+            const frame = new THREE.Mesh(
+                new THREE.BoxGeometry(0.14 * scale, 0.14 * scale, 0.015),
+                new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.8 })
+            );
+            frame.position.set(side * 0.2 * scale, 0.35 * scale, bodyD / 2 + 0.005);
+            house.add(frame);
+        });
+
+        // Side windows
+        [-1, 1].forEach(side => {
+            const win = new THREE.Mesh(
+                new THREE.BoxGeometry(0.02, 0.1 * scale, 0.1 * scale),
+                windowMat
+            );
+            win.position.set(side * (bodyW / 2 + 0.01), 0.3 * scale, 0);
+            house.add(win);
+        });
+
+        // Chimney
+        const chimney = new THREE.Mesh(
+            new THREE.BoxGeometry(0.1 * scale, 0.25 * scale, 0.1 * scale),
+            new THREE.MeshStandardMaterial({ color: 0x8B4513, roughness: 0.9 })
+        );
+        chimney.position.set(bodyW * 0.2, bodyH + 0.3 * scale, 0);
+        chimney.castShadow = true;
+        house.add(chimney);
+
+        // Chimney snow cap
+        const chimSnow = new THREE.Mesh(
+            new THREE.BoxGeometry(0.12 * scale, 0.03 * scale, 0.12 * scale),
+            new THREE.MeshStandardMaterial({ color: 0xf0f4ff, roughness: 0.9 })
+        );
+        chimSnow.position.set(bodyW * 0.2, bodyH + 0.43 * scale, 0);
+        house.add(chimSnow);
+
+        // Snow drift at base
+        const drift = new THREE.Mesh(
+            new THREE.SphereGeometry(0.3 * scale, 8, 4, 0, Math.PI * 2, 0, Math.PI / 2),
+            new THREE.MeshStandardMaterial({ color: 0xf0f4ff, roughness: 0.9 })
+        );
+        drift.position.set(0, 0, bodyD / 2 + 0.1);
+        drift.scale.set(1.5, 0.3, 0.8);
+        house.add(drift);
+
+        // Wreath on door
+        const wreath = new THREE.Mesh(
+            new THREE.TorusGeometry(0.06 * scale, 0.015 * scale, 8, 16),
+            new THREE.MeshStandardMaterial({ color: 0x1a5c2a, roughness: 0.8 })
+        );
+        wreath.position.set(0, 0.2 * scale, bodyD / 2 + 0.03);
+        house.add(wreath);
+
+        // Wreath ribbon
+        const wreathBow = new THREE.Mesh(
+            new THREE.SphereGeometry(0.02 * scale, 6, 6),
+            new THREE.MeshStandardMaterial({ color: 0xff0000, roughness: 0.5 })
+        );
+        wreathBow.position.set(0, 0.15 * scale, bodyD / 2 + 0.04);
+        house.add(wreathBow);
+
+        // Window light (point light)
+        const winLight = new THREE.PointLight(0xffaa33, 0.5, 1.5);
+        winLight.position.set(0, 0.35 * scale, bodyD / 2 + 0.2);
+        house.add(winLight);
+
+        return house;
+    }
+
+    // Place houses around the square
+    const housePositions = [
+        { angle: 0, dist: 2.8, scale: 1.0 },
+        { angle: Math.PI / 4, dist: 3.0, scale: 0.85 },
+        { angle: Math.PI / 2, dist: 2.8, scale: 1.1 },
+        { angle: 3 * Math.PI / 4, dist: 3.1, scale: 0.9 },
+        { angle: Math.PI, dist: 2.9, scale: 1.05 },
+        { angle: 5 * Math.PI / 4, dist: 3.0, scale: 0.8 },
+        { angle: 3 * Math.PI / 2, dist: 2.8, scale: 1.0 },
+        { angle: 7 * Math.PI / 4, dist: 3.2, scale: 0.9 },
+    ];
+
+    const houses = [];
+    housePositions.forEach((pos, i) => {
+        const house = createHouse(
+            houseColors[i % houseColors.length],
+            roofColors[i % roofColors.length],
+            pos.scale
+        );
+        house.position.set(
+            Math.cos(pos.angle) * pos.dist,
+            GROUND_Y + 0.05,
+            Math.sin(pos.angle) * pos.dist
+        );
+        house.lookAt(0, GROUND_Y + 0.05, 0);
+        house.rotateY(Math.PI); // face towards center
+        globe.add(house);
+        houses.push(house);
+    });
+
+    // ============ STREET LAMPS ============
+    const lampPositions = [
+        { x: 1.2, z: 1.2 }, { x: -1.2, z: 1.2 },
+        { x: 1.2, z: -1.2 }, { x: -1.2, z: -1.2 }
+    ];
+
+    const lampLights = [];
+    lampPositions.forEach(pos => {
+        const lamp = new THREE.Group();
+
+        // Pole
+        const pole = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.02, 0.03, 0.8, 8),
+            new THREE.MeshStandardMaterial({ color: 0x222222, metalness: 0.8, roughness: 0.3 })
+        );
+        pole.position.y = 0.4;
+        lamp.add(pole);
+
+        // Lamp head
+        const lampHead = new THREE.Mesh(
+            new THREE.SphereGeometry(0.06, 8, 8),
+            new THREE.MeshStandardMaterial({
+                color: 0xffdd44,
+                emissive: 0xffcc00,
+                emissiveIntensity: 1.5,
+                transparent: true,
+                opacity: 0.9
+            })
+        );
+        lampHead.position.y = 0.85;
+        lamp.add(lampHead);
+
+        // Lamp cap
+        const cap = new THREE.Mesh(
+            new THREE.ConeGeometry(0.08, 0.05, 8),
+            new THREE.MeshStandardMaterial({ color: 0x222222, metalness: 0.8, roughness: 0.3 })
+        );
+        cap.position.y = 0.92;
+        lamp.add(cap);
+
+        // Light
+        const light = new THREE.PointLight(0xffcc44, 1.5, 2.5);
+        light.position.y = 0.85;
+        light.castShadow = true;
+        lamp.add(light);
+        lampLights.push(light);
+
+        // Snow on lamp
+        const lampSnow = new THREE.Mesh(
+            new THREE.SphereGeometry(0.05, 6, 4),
+            new THREE.MeshStandardMaterial({ color: 0xf0f4ff, roughness: 0.9 })
+        );
+        lampSnow.position.y = 0.95;
+        lampSnow.scale.y = 0.5;
+        lamp.add(lampSnow);
+
+        lamp.position.set(pos.x, GROUND_Y + 0.05, pos.z);
+        globe.add(lamp);
+    });
+
+    // ============ STRING LIGHTS BETWEEN HOUSES ============
+    const stringLightMat = new THREE.MeshStandardMaterial({
+        color: 0xff0000, emissive: 0xff0000, emissiveIntensity: 2.0
+    });
+    const stringLightMat2 = new THREE.MeshStandardMaterial({
+        color: 0x00ff00, emissive: 0x00ff00, emissiveIntensity: 2.0
+    });
+    const stringLightMat3 = new THREE.MeshStandardMaterial({
+        color: 0x0088ff, emissive: 0x0088ff, emissiveIntensity: 2.0
+    });
+    const stringLightMat4 = new THREE.MeshStandardMaterial({
+        color: 0xffd700, emissive: 0xffd700, emissiveIntensity: 2.0
+    });
+
+    const stringMats = [stringLightMat, stringLightMat2, stringLightMat3, stringLightMat4];
+
+    for (let i = 0; i < housePositions.length; i++) {
+        const next = (i + 1) % housePositions.length;
+        const p1 = housePositions[i];
+        const p2 = housePositions[next];
+
+        const start = new THREE.Vector3(
+            Math.cos(p1.angle) * p1.dist,
+            GROUND_Y + 0.7 * p1.scale,
+            Math.sin(p1.angle) * p1.dist
+        );
+        const end = new THREE.Vector3(
+            Math.cos(p2.angle) * p2.dist,
+            GROUND_Y + 0.7 * p2.scale,
+            Math.sin(p2.angle) * p2.dist
+        );
+
+        // Catenary curve (sagging wire)
+        const mid = start.clone().add(end).multiplyScalar(0.5);
+        mid.y -= 0.3;
+
+        const curve = new THREE.QuadraticBezierCurve3(start, mid, end);
+        const points = curve.getPoints(20);
+
+        // Wire
+        const wireGeo = new THREE.BufferGeometry().setFromPoints(points);
+        const wire = new THREE.Line(wireGeo, new THREE.LineBasicMaterial({ color: 0x333333 }));
+        globe.add(wire);
+
+        // Lights along the wire
+        for (let j = 0; j < 12; j++) {
+            const t = (j + 0.5) / 12;
+            const pt = curve.getPoint(t);
+            const bulb = new THREE.Mesh(
+                new THREE.SphereGeometry(0.03, 6, 6),
+                stringMats[(i + j) % stringMats.length]
+            );
+            bulb.position.copy(pt);
+            globe.add(bulb);
+        }
+    }
+
+    // ============ SMALL DECORATIVE TREES ============
+    function createSmallTree(x, z, scale = 0.5) {
+        const tree = new THREE.Group();
+
+        const trunk = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.03 * scale, 0.05 * scale, 0.2 * scale, 6),
+            new THREE.MeshStandardMaterial({ color: 0x3d2215, roughness: 0.9 })
+        );
+        trunk.position.y = 0.1 * scale;
+        tree.add(trunk);
+
+        const cone1 = new THREE.Mesh(
+            new THREE.ConeGeometry(0.25 * scale, 0.4 * scale, 8),
+            new THREE.MeshStandardMaterial({ color: 0x1a5c2a, roughness: 0.8 })
+        );
+        cone1.position.y = 0.35 * scale;
+        cone1.castShadow = true;
+        tree.add(cone1);
+
+        const cone2 = new THREE.Mesh(
+            new THREE.ConeGeometry(0.18 * scale, 0.3 * scale, 8),
+            new THREE.MeshStandardMaterial({ color: 0x1e6b30, roughness: 0.8 })
+        );
+        cone2.position.y = 0.55 * scale;
+        cone2.castShadow = true;
+        tree.add(cone2);
+
+        // Snow on top
+        const snowCap = new THREE.Mesh(
+            new THREE.ConeGeometry(0.08 * scale, 0.12 * scale, 8),
+            new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9 })
+        );
+        snowCap.position.y = 0.7 * scale;
+        tree.add(snowCap);
+
+        tree.position.set(x, GROUND_Y + 0.05, z);
+        globe.add(tree);
+    }
+
+    createSmallTree(2.0, 0.5, 0.6);
+    createSmallTree(-1.8, -0.8, 0.5);
+    createSmallTree(0.5, -2.2, 0.7);
+    createSmallTree(-2.5, 1.5, 0.4);
+    createSmallTree(1.5, 2.2, 0.5);
+    createSmallTree(-0.5, 2.5, 0.45);
+    createSmallTree(2.8, -1.5, 0.55);
+    createSmallTree(-2.8, -0.5, 0.5);
+
+    // ============ SNOWFLAKES (PARTICLES) ============
+    const snowCount = 500;
+    const snowGeo = new THREE.BufferGeometry();
+    const snowPositions = new Float32Array(snowCount * 3);
+    const snowVelocities = new Float32Array(snowCount);
+    const snowPhases = new Float32Array(snowCount);
+
+    for (let i = 0; i < snowCount; i++) {
+        // Random position within the globe sphere
+        const r = Math.random() * GLOBE_RADIUS * 0.9;
+        const theta = Math.random() * Math.PI * 2;
+        const phi = Math.acos(2 * Math.random() - 1);
+
+        snowPositions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
+        snowPositions[i * 3 + 1] = GROUND_Y + Math.random() * (GLOBE_RADIUS * 2 - 1);
+        snowPositions[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
+
+        snowVelocities[i] = 0.005 + Math.random() * 0.01;
+        snowPhases[i] = Math.random() * Math.PI * 2;
+    }
+
+    snowGeo.setAttribute('position', new THREE.BufferAttribute(snowPositions, 3));
+
+    const snowMat = new THREE.PointsMaterial({
+        color: 0xffffff,
+        size: 0.03,
+        transparent: true,
+        opacity: 0.8,
+        sizeAttenuation: true
+    });
+
+    const snowFlakes = new THREE.Points(snowGeo, snowMat);
+    globe.add(snowFlakes);
+
+    // ============ SMOKE PARTICLES ============
+    const smokeParticles = [];
+    const smokeMat = new THREE.MeshStandardMaterial({
+        color: 0xaaaaaa,
+        transparent: true,
+        opacity: 0.4,
+        roughness: 1.0
+    });
+
+    houses.forEach((house, i) => {
+        const chimneyWorldPos = new THREE.Vector3();
+        house.children.forEach(child => {
+            if (child.geometry && child.geometry.type === 'BoxGeometry') {
+                // Find chimney by position
+            }
+        });
+
+        // Approximate chimney position
+        const housePos = house.position;
+        const smokeGroup = new THREE.Group();
+        smokeGroup.position.set(housePos.x, GROUND_Y + 0.9 * housePositions[i].scale, housePos.z);
+
+        for (let j = 0; j < 4; j++) {
+            const puff = new THREE.Mesh(
+                new THREE.SphereGeometry(0.04 + Math.random() * 0.03, 6, 6),
+                smokeMat.clone()
+            );
+            puff.position.y = j * 0.1;
+            puff.userData = {
+                offset: j * 0.1,
+                phase: Math.random() * Math.PI * 2,
+                speed: 0.3 + Math.random() * 0.2
+            };
+            smokeGroup.add(puff);
+            smokeParticles.push(puff);
+        }
+        globe.add(smokeGroup);
+    });
+
+    // ============ LIGHTING ============
+    // Ambient
+    const ambient = new THREE.AmbientLight(0x1a1a3a, 0.5);
+    scene.add(ambient);
+
+    // Moon light (cool blue from above)
+    const moonLight = new THREE.DirectionalLight(0x4466aa, 0.3);
+    moonLight.position.set(5, 10, 5);
+    scene.add(moonLight);
+
+    // Warm interior light (simulates the glow inside the globe)
+    const interiorLight = new THREE.PointLight(0xffaa44, 1.0, 8);
+    interiorLight.position.set(0, 2, 0);
+    globe.add(interiorLight);
+
+    // Additional warm fill
+    const fillLight = new THREE.PointLight(0xff6622, 0.5, 6);
+    fillLight.position.set(0, 1, 0);
+    globe.add(fillLight);
+
+    // ============ EXTERNAL AMBIANCE ============
+    // Stars in background
+    const starsGeo = new THREE.BufferGeometry();
+    const starsCount = 200;
+    const starsPos = new Float32Array(starsCount * 3);
+    for (let i = 0; i < starsCount; i++) {
+        const r = 30 + Math.random() * 50;
+        const theta = Math.random() * Math.PI * 2;
+        const phi = Math.acos(2 * Math.random() - 1);
+        starsPos[i * 3] = r * Math.sin(phi) * Math.cos(theta);
+        starsPos[i * 3 + 1] = r * Math.sin(phi) * Math.sin(theta) + 10;
+        starsPos[i * 3 + 2] = r * Math.cos(phi);
+    }
+    starsGeo.setAttribute('position', new THREE.BufferAttribute(starsPos, 3));
+    const starsMat = new THREE.PointsMaterial({ color: 0xffffff, size: 0.1, transparent: true, opacity: 0.7 });
+    const stars = new THREE.Points(starsGeo, starsMat);
+    scene.add(stars);
+
+    // ============ ANIMATION ============
+    const clock = new THREE.Clock();
+
+    function animate() {
+        requestAnimationFrame(animate);
+        const t = clock.getElapsedTime();
+        const dt = clock.getDelta();
+
+        // Gentle globe rotation
+        globe.rotation.y = Math.sin(t * 0.1) * 0.15;
+
+        // Star pulse
+        star.scale.setScalar(1 + Math.sin(t * 3) * 0.15);
+        starLight.intensity = 2 + Math.sin(t * 3) * 0.5;
+        star.rotation.y = t * 0.5;
+
+        // Snow falling
+        const positions = snowFlakes.geometry.attributes.position.array;
+        for (let i = 0; i < snowCount; i++) {
+            positions[i * 3 + 1] -= snowVelocities[i];
+            positions[i * 3] += Math.sin(t * 2 + snowPhases[i]) * 0.002;
+            positions[i * 3 + 2] += Math.cos(t * 1.5 + snowPhases[i]) * 0.002;
+
+            // Reset if below ground or outside globe
+            const x = positions[i * 3];
+            const y = positions[i * 3 + 1];
+            const z = positions[i * 3 + 2];
+            const distSq = x * x + (y - 0.5) * (y - 0.5) + z * z;
+            if (y < GROUND_Y + 0.1 || distSq > (GLOBE_RADIUS * 0.9) ** 2) {
+                // Reset to top
+                const r = Math.random() * GLOBE_RADIUS * 0.5;
+                const theta = Math.random() * Math.PI * 2;
+                positions[i * 3] = r * Math.cos(theta);
+                positions[i * 3 + 1] = GLOBE_RADIUS * 0.7 + Math.random();
+                positions[i * 3 + 2] = r * Math.sin(theta);
+            }
+        }
+        snowFlakes.geometry.attributes.position.needsUpdate = true;
+
+        // Smoke animation
+        smokeParticles.forEach(puff => {
+            const { offset, phase, speed } = puff.userData;
+            const cycle = ((t * speed + phase) % 1);
+            puff.position.y = offset + cycle * 0.5;
+            puff.position.x = Math.sin(t * 2 + phase) * 0.05 * cycle;
+            puff.position.z = Math.cos(t * 1.5 + phase) * 0.05 * cycle;
+            puff.material.opacity = 0.4 * (1 - cycle);
+            puff.scale.setScalar(0.5 + cycle * 1.5);
+        });
+
+        // Lamp flicker
+        lampLights.forEach((light, i) => {
+            light.intensity = 1.3 + Math.sin(t * 5 + i * 2) * 0.2 + Math.sin(t * 13 + i) * 0.1;
+        });
+
+        // String light twinkle
+        stringMats.forEach((mat, i) => {
+            mat.emissiveIntensity = 1.5 + Math.sin(t * 2 + i * 1.5) * 0.8;
+        });
+
+        // Interior light subtle pulse
+        interiorLight.intensity = 1.0 + Math.sin(t * 0.5) * 0.15;
+
+        // Stars twinkle
+        starsMat.opacity = 0.5 + Math.sin(t * 0.3) * 0.2;
+
+        controls.update();
+        renderer.render(scene, camera);
+    }
+
+    // ============ RESIZE ============
+    window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+    animate();
+    </script>
+</body>
+</html>
