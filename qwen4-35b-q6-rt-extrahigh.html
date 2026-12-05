@@ -571,7 +571,7 @@ fn vsMain(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4f {
 @fragment
 fn fsMain(@builtin(position) frag: vec4f) -> @location(0) vec4f {
   let fc = frag.xy;
-  let uv = (2.0 * fc - u.res) / u.res.y;
+  let uv = vec2f(2.0 * fc.x - u.res.x, u.res.y - 2.0 * fc.y) / u.res.y;
 
   // camera (slow orbit + user control)
   let tgt = vec3f(0.0, -0.12, 0.0);
