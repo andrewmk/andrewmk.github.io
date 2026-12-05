@@ -47,7 +47,7 @@ struct Hit { d: f32, m: f32, aux: f32 };
 struct Hse { c: vec3f, a: f32, w: f32, hh: f32, rh: f32, dp: f32, smoke: f32 };
 struct Prs { c: vec3f, rot: f32, s: vec3f };
 
-var<uniform> u: Uniforms;
+@group(0) @binding(0) var<uniform> u: Uniforms;
 
 const TAU: f32 = 6.28318530718;
 
