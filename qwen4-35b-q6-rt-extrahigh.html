@@ -49,7 +49,6 @@ struct Prs { c: vec3f, rot: f32, s: vec3f };
 
 var<uniform> u: Uniforms;
 
-const PI: f32 = 3.14159265359;
 const TAU: f32 = 6.28318530718;
 
 // material ids
@@ -117,8 +116,9 @@ fn houseFrame(i: f32) -> Hse {
   let cx = cos(ang) * r;
   let cz = sin(ang) * r;
   let gy = groundH(cx, cz) - 0.02;
-  return Hse(c: vec3f(cx, gy, cz), a: ang, w: 0.085 + 0.030 * h1, hh: 0.13 + 0.07 * h2,
-             rh: 0.07 + 0.05 * h3, dp: 0.10 + 0.035 * h4, smoke: step(0.5, h5));
+  return Hse(vec3f(cx, gy, cz), ang,
+             0.085 + 0.030 * h1, 0.13 + 0.07 * h2,
+             0.07 + 0.05 * h3, 0.10 + 0.035 * h4, step(0.5, h5));
 }
 fn chimneyTop(i: f32) -> vec3f {
   let hf = houseFrame(i);
@@ -131,8 +131,8 @@ fn presentFrame(i: f32) -> Prs {
   let rad = 0.16 + 0.13 * hash11(i + 3.3);
   let s = 0.028 + 0.020 * hash11(i + 9.1);
   let sy = s * (0.75 + 0.5 * hash11(i + 4.4));
-  return Prs(c: vec3f(cos(ang) * rad, -0.523 + sy * 0.92, sin(ang) * rad),
-             rot: hash11(i + 6.6) * TAU, s: vec3f(s, sy, s * 0.82));
+  return Prs(vec3f(cos(ang) * rad, -0.523 + sy * 0.92, sin(ang) * rad),
+             hash11(i + 6.6) * TAU, vec3f(s, sy, s * 0.82));
 }
 fn lampPos(i: f32) -> vec3f {
   let ang = i * 2.0944 + 1.30;
@@ -234,7 +234,7 @@ fn mapInterior(pIn: vec3f) -> Hit {
     let dc = length(pIn - nose) - 0.013;
     if (dc < d) { d = dc; m = M_CARROT; }
   }
-  return Hit(d: d, m: m, aux: aux);
+  return Hit(d, m, aux);
 }
 
 // ---------- exterior map (globe base) ----------
@@ -248,8 +248,9 @@ fn mapExterior(p: vec3f) -> Hit {
   if (r2 < d) { d = r2; m = 1.0; }
   if (foot < d) { d = foot; m = 0.0; }
   if (plate < d) { d = plate; m = 1.0; }
-  return Hit(d: d, m: m, aux: 0.0);
+  return Hit(d, m, aux0());
 }
+fn aux0() -> f32 { return 0.0; }
 fn marchExterior(ro: vec3f, rd: vec3f) -> vec2f {
   var t = 0.02;
   for (var i: i32 = 0; i < 48; i++) {
@@ -330,7 +331,7 @@ fn shadeInterior(ro: vec3f, rd: vec3f, tmax: f32) -> vec3f {
 
   if (hm < 0.5) { // snow
     albedo = vec3f(0.90, 0.93, 1.00);
-    let sp = hash31(floor(p * 160.0));
+    let sp = hash33(floor(p * 160.0));
     let spk = step(0.9965, sp.x) * (0.5 + 0.5 * sin(u.time * 5.0 + sp.y * 80.0));
     albedo += vec3f(1.0) * spk * 0.9;
     specK = 0.4; shine = 70.0;
@@ -435,7 +436,7 @@ fn bokeh(rd: vec3f) -> vec3f {
     let fp = vec2f(hash21(idc + 3.1), hash21(idc + 7.7));
     let dd = length(fr - fp);
     let rr = 0.16 + 0.14 * hash21(idc + 1.3);
-    let b = smoothstep(rr, rr * 0.55, dd);
+    let b = 1.0 - smoothstep(rr * 0.55, rr, dd);
     let band = smoothstep(-0.30, -0.05, v) * (1.0 - smoothstep(0.15, 0.5, v));
     let bc = mix(vec3f(1.0, 0.62, 0.25), vec3f(0.45, 0.62, 1.0), hash21(idc + 5.5));
     col = bc * b * band * 0.22 * (0.7 + 0.3 * sin(u.time * 0.9 + h * 40.0));
@@ -464,8 +465,9 @@ fn envColor(rd: vec3f) -> vec3f {
 
 // ---------- exterior shading ----------
 fn shadeBase(p: vec3f, n: vec3f, rd: vec3f, mat: f32) -> vec3f {
-  var albedo: vec3f;
-  var specK: f32; var shine: f32;
+  var albedo = vec3f(0.4);
+  var specK = 0.3;
+  var shine = 40.0;
   if (mat < 0.5) {
     let ang = atan2(p.z, p.x);
     let grain = 0.5 + 0.5 * sin(ang * 60.0 + p.y * 20.0 + 2.0 * sin(ang * 7.0));
@@ -519,14 +521,14 @@ fn volumetrics(ro: vec3f, rd: vec3f, t0: f32, t1: f32, j: f32) -> vec3f {
       let fp = 0.18 + 0.64 * fract(rnd.yzx * 7.31);
       let dd = length(fr - fp);
       let sz = 0.09 + 0.07 * fract(rnd.z * 13.7);
-      acc += smoothstep(sz, sz * 0.25, dd);
+      acc += 1.0 - smoothstep(sz * 0.25, sz, dd);
     }
     // twinkling ice dust
     let q2 = p * 23.0 + vec3f(0.0, u.snowT * 0.35, 0.0);
     let r2 = hash33(floor(q2) + 31.7);
     if (r2.x > 0.90) {
       let dd2 = length(fract(q2) - vec3f(0.2 + 0.6 * r2.y, 0.2 + 0.6 * r2.z, 0.2 + 0.6 * r2.x));
-      acc += smoothstep(0.07, 0.0, dd2) * (0.5 + 0.5 * sin(u.time * 7.0 + r2.y * 60.0)) * 0.7;
+      acc += (1.0 - smoothstep(0.0, 0.07, dd2)) * (0.5 + 0.5 * sin(u.time * 7.0 + r2.y * 60.0)) * 0.7;
     }
     // chimney smoke
     for (var jj: i32 = 0; jj < 6; jj++) {
@@ -629,8 +631,8 @@ fn fsMain(@builtin(position) frag: vec4f) -> @location(0) vec4f {
 
   // post
   col = tonemap(col * 1.15);
-  let q = fc / u.res;
-  col *= 0.30 + 0.70 * pow(16.0 * q.x * q.y * (1.0 - q.x) * (1.0 - q.y), 0.18);
+  let vg = fc / u.res;
+  col *= 0.30 + 0.70 * pow(16.0 * vg.x * vg.y * (1.0 - vg.x) * (1.0 - vg.y), 0.18);
   col += (hash21(fc + vec2f(fract(u.time) * 113.0, fract(u.time * 0.7) * 71.0)) - 0.5) * 0.012;
   col = pow(max(col, vec3f(0.0)), vec3f(0.4545));
   return vec4f(col, 1.0);
