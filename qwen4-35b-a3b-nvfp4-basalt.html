@@ -428,8 +428,10 @@ const scene = new THREE.Scene();
 scene.fog = new THREE.FogExp2(0x0b1128, 0.0065);
 
 const camera = new THREE.PerspectiveCamera(38, innerWidth/innerHeight, 0.1, 500);
-const CAM_HOME = new THREE.Vector3(0, 24.5, 37.0);
-const TGT_HOME = new THREE.Vector3(0, 9.4, 0);
+/* start a quarter-turn into the auto-rotate orbit (it travels toward
+   decreasing azimuth), so the scene opens 90° further on */
+const CAM_HOME = new THREE.Vector3(-22.6, 21.5, 0.0);
+const TGT_HOME = new THREE.Vector3(0, 8.6, 0);
 camera.position.copy(CAM_HOME);
 
 const controls = new OrbitControls(camera, renderer.domElement);
@@ -2582,7 +2584,7 @@ let TRAIN = null;
 const SLEIGH = {root:null, sleigh:null, rud:null, parts:[], traces:[], legs:[], tailParts:[], rope:null, angle:R(0,TAU)};
 const SANTA = {sg:null, mode:'ride', t:0, next:14, armPivots:[],
   p0:new THREE.Vector3(), p1:new THREE.Vector3(), p2:new THREE.Vector3()};
-const VISIT = {t:0, legs:[], angA:0, ang0:0, dAng:0, gapAB:0.5, yNow:0, T0:8};
+const VISIT = {t:0, legs:[], angA:0, ang0:0, dAng:0, gapAB:0.5, yNow:0, T0:8, bk0:0.30, pt0:-0.06};
 let SANTA_OUT = false;   /* true while Santa is down the flue: reins park at the seat, tailgate opens, rope drops */
 window.__VIS__ = {SANTA, VISIT};
 const SC = 1.28;   /* rig scale: 1.5x the old 0.85 so Santa reads well */
@@ -3185,6 +3187,7 @@ function animate(){
         VISIT.ang0=a0;
         VISIT.dAng=dAng;
         VISIT.gapAB=gapAB;
+        VISIT.bk0=bank0; VISIT.pt0=pitch;   /* carry the cruise attitude into the dive */
         VISIT.T0=dAng/VRATE;
         VISIT.yNow=14.2+Math.sin(t*0.5)*1.15;
         SANTA.mode='visit';
@@ -3216,12 +3219,15 @@ function animate(){
           radB=INNER+(LA.rChim-INNER)*sm((vt-T0*0.55)/(T0*0.45));
         }
         y=VISIT.yNow+(yH-VISIT.yNow)*sm(vt/(T0*0.8));
-        bk=0.42; pt=-0.14;
+        /* bank into the turn, then level out early so the sleigh is already
+           upright by the time it stops over the chimney - no snap at the stop */
+        const rise=sm(vt/(T0*0.3)), lev=sm((vt-T0*0.62)/(T0*0.38));
+        bk=(VISIT.bk0+(0.42-VISIT.bk0)*rise)*(1-lev);
+        pt=(VISIT.pt0+(-0.14-VISIT.pt0)*rise)*(1-lev);
       } else if(vt<hop0){
-        /* hover over the first chimney, level out */
+        /* hover over the first chimney, level */
         SLEIGH.angle=VISIT.angA;
         radB=LA.rChim;
-        bk=0.42*Math.max(0,1-(vt-T0)/0.5);
         y=yH+bob*0.5;
       } else if(vt<hop1){
         /* fly forwards to the next chimney at the same altitude */
@@ -3229,12 +3235,11 @@ function animate(){
         SLEIGH.angle=VISIT.angA+VISIT.gapAB*u;
         radB=LA.rChim+(LB.rChim-LA.rChim)*u;
         y=yH+bob*0.5;
-        bk=0.10+0.24*Math.sin(u*Math.PI);
+        bk=0.26*Math.sin(u*Math.PI);
       } else if(vt<climb0){
-        /* hover over the second chimney, level out */
+        /* hover over the second chimney, level */
         SLEIGH.angle=VISIT.angA+VISIT.gapAB;
         radB=LB.rChim;
-        bk=0.42*Math.max(0,1-(vt-hop1)/0.5);
         y=yH+bob*0.5;
       } else {
         /* climb clear of the roofs first, tuck in above the tower tops,
@@ -3253,7 +3258,7 @@ function animate(){
           const u=sm((s-0.55)/0.45);
           radB=INNER+(RR-INNER)*u;
           y=14.0+(cruise-14.0)*u;
-          bk=0.42; pt=-0.08;
+          bk=0.42-0.12*u; pt=-0.08+0.02*u;   /* settle into the cruise attitude */
         }
       }
       placeFlight(SLEIGH.angle, radB, y, bk, pt);
