@@ -1281,19 +1281,34 @@ for (let i=0;i<14;i++){
 }
 
 /* ============================ falling snow ========================= */
+const SNOW_R = 3.05;   // snow volume stays just inside the glass
+
+/* Uniformly random point inside the sphere, optionally requiring a
+   minimum height. Rejection sampling — cheap and good enough. Used for
+   both the initial fill and the ground respawn, so flakes are spread
+   across the full width of the globe at all times. */
+function setGlobePoint(arr, i3, minY){
+  for (let tries=0; tries<32; tries++){
+    const r  = Math.cbrt(rand())*SNOW_R;
+    const th = rand()*TAU;
+    const ph = Math.acos(rand()*2-1);
+    const sp = Math.sin(ph);
+    const y  = GLOBE_C.y + r*Math.cos(ph);
+    if (y < minY) continue;
+    arr[i3]   = r*sp*Math.cos(th);
+    arr[i3+1] = y;
+    arr[i3+2] = r*sp*Math.sin(th);
+    return;
+  }
+  arr[i3] = 0; arr[i3+1] = GY + 4.6; arr[i3+2] = 0;
+}
+
 const snowSystems = [];
 function addSnow(count, size, fall, opacity){
   const pos = new Float32Array(count*3);
   const kicks = [], phases = [];
   for (let i=0;i<count;i++){
-    let x,y,z;
-    do {
-      const r = Math.cbrt(rand())*3.0, th = rand()*TAU, ph = Math.acos(rand()*2-1);
-      x = r*Math.sin(ph)*Math.cos(th);
-      y = GLOBE_C.y + r*Math.cos(ph)*0.9;
-      z = r*Math.sin(ph)*Math.sin(th);
-    } while (y < 0.75);
-    pos[i*3] = x; pos[i*3+1] = y; pos[i*3+2] = z;
+    setGlobePoint(pos, i*3, 0.85);
     kicks.push(new THREE.Vector3());
     phases.push(rand()*TAU);
   }
@@ -1306,8 +1321,8 @@ function addSnow(count, size, fall, opacity){
   root.add(pts);
   snowSystems.push({ pts, pos, count, kicks, phases, fall, swayF:rr(0.6,1.4) });
 }
-addSnow(520, 0.05,  0.24, 0.9);
-addSnow(240, 0.085, 0.34, 0.95);
+addSnow(700, 0.05,  0.24, 0.9);
+addSnow(320, 0.085, 0.34, 0.95);
 
 const tmpV = new THREE.Vector3();
 function updateSnow(dt, t){
@@ -1327,7 +1342,7 @@ function updateSnow(dt, t){
         arr[j] = tmpV.x*s; arr[j+1] = GLOBE_C.y + tmpV.y*s; arr[j+2] = tmpV.z*s;
       }
       if (arr[j+1] < 0.64){
-        arr[j] = rr(-1.2,1.2); arr[j+1] = 5.0 + rand()*0.7; arr[j+2] = rr(-1.2,1.2);
+        setGlobePoint(arr, j, 3.4);   // respawn across the full width, near the top
         k.set(0,0,0);
       }
     }
