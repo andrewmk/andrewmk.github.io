@@ -925,6 +925,8 @@ const villageGroup = new THREE.Group();
 globeGroup.add(villageGroup);
 
 const smokeSources = [];   // world-space chimney tips
+const BUILDINGS_R = [];    // every building: {angle, chim:[tip], tower}
+let _curBldg = null;       // building currently being built (chimney registry)
 const bulbPats = [];       // {p:Vector3, phase} — garland / string lights
 const clockHands = [];
 
@@ -1091,9 +1093,9 @@ function buildChimney(B, g, {x, z, yBase, h=0.7, w=0.26, smoke=false}){
   B.add(GEO.box, MAT.brickDark, [x, yBase+h/2, z], [0,0,0], [w, h, w]);
   B.add(GEO.box, MAT.stone, [x, yBase+h+0.03, z], [0,0,0], [w+0.1, 0.07, w+0.1]);
   B.add(GEO.box, MAT.iron, [x, yBase+h+0.075, z], [0,0,0], [w*0.5, 0.05, w*0.5]);
-  const wp = L2W(g, x, yBase+h+0.12, z);
-  addSnowClump(wp.x, wp.y, wp.z, w*0.55, w*0.22);
-  if(smoke) smokeSources.push(L2W(g, x, yBase+h+0.18, z));
+  const tip = L2W(g, x, yBase+h+0.18, z);
+  if(smoke) smokeSources.push(tip);
+  if(_curBldg) _curBldg.chim.push(tip);
 }
 
 /* — half-timbering overlay — */
@@ -1125,7 +1127,12 @@ function placeBuilding(angleDeg, radius, buildFn){
   g.rotation.y = a + Math.PI;             // face the square
   villageGroup.add(g);
   g.updateMatrixWorld(true);
+  const rec = {angle:((angleDeg%360)+360)%360, chim:[], tower:false};
+  BUILDINGS_R.push(rec);
+  _curBldg = rec;
   buildFn(g);
+  _curBldg = null;
+  rec.tower = !!g.userData.isTower;
   return g;
 }
 
@@ -1195,7 +1202,7 @@ function makeCottage(cfg){
     /* chimney */
     const cb = new Builder(g);
     buildChimney(cb, g, {x:chimneyAt?.x ?? w*0.28, z:chimneyAt?.z ?? 0,
-      yBase:h-0.15, h:roofH*0.9+0.4, smoke: smoke ?? rand()<0.5});
+      yBase:h-0.15, h:roofH*1.15+0.65, smoke: smoke ?? rand()<0.5});
     cb.finish();
 
     /* irregular snow banks hugging the foundations */
@@ -1225,6 +1232,7 @@ function makeCottage(cfg){
 /* ---------- clock tower ---------- */
 function makeClockTower(){
   return (g)=>{
+    g.userData.isTower = true;
     const B = new Builder(g);
     const H = 4.6, W = 1.15;
     B.add(GEO.box, MAT.stoneWarm, [0, H/2, 0], [0,0,0], [W, H, W]);
@@ -1366,6 +1374,21 @@ placeBuilding(327, 5.55, makeCottage({w:1.7, d:1.45, floors:2, wallMat:MAT.plast
   roofMat:MAT.shingleRed, roofH:0.82, shutters:0xf0e6ce, boxWins:true}));
 placeBuilding(350, 5.5,  makeCottage({w:1.85, d:1.5, floors:1, fh:1.05, wallMat:MAT.brickDark,
   roofMat:MAT.slate, roofH:0.85, shutters:0xd4af5a, smoke:true, cool:true}));
+
+/* — fixed chimney-visit targets: the third and fourth houses after the
+   clock tower (78°, 108°, 145°, 175° …), counted around the ring in
+   ascending angle order; the third is two houses past the first hover — */
+const VISIT_TARGETS = (()=>{
+  const ring = BUILDINGS_R.slice().sort((p,q)=>p.angle-q.angle);
+  const ti = ring.findIndex(b=>b.tower);
+  const out = [];
+  if(ti >= 0)
+    for(let k=3; k<=ring.length && out.length<2; k++){
+      const b = ring[(ti+k)%ring.length];
+      if(b.chim.length) out.push(b.chim[0]);
+    }
+  return out;
+})();
 
 /* hanging shop signs */
 function addShopSign(angleDeg, radius, y, text, sub, tint){
@@ -2554,6 +2577,188 @@ let TRAIN = null;
 }
 
 /* ============================================================
+   18c.  SANTA'S SLEIGH & REINDEER TEAM — circling the top of the globe
+============================================================ */
+const SLEIGH = {root:null, sleigh:null, rud:null, parts:[], traces:[], legs:[], tailParts:[], rope:null, angle:R(0,TAU)};
+const SANTA = {sg:null, mode:'ride', t:0, next:14, armPivots:[],
+  p0:new THREE.Vector3(), p1:new THREE.Vector3(), p2:new THREE.Vector3()};
+const VISIT = {t:0, legs:[], angA:0, ang0:0, dAng:0, gapAB:0.5, yNow:0, T0:8};
+let SANTA_OUT = false;   /* true while Santa is down the flue: reins park at the seat, tailgate opens, rope drops */
+window.__VIS__ = {SANTA, VISIT};
+const SC = 1.28;   /* rig scale: 1.5x the old 0.85 so Santa reads well */
+const _seatV = new THREE.Vector3();
+function sleighSeat(out){ return out.copy(SLEIGH.sleigh.localToWorld(_seatV.set(0,0.34,-0.30))); }
+function setStrut(m,a,b,r){
+  const dir=b.clone().sub(a); const len=dir.length();
+  m.position.copy(a).addScaledVector(dir,0.5);
+  m.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0), dir.normalize());
+  m.scale.set(r,len,r);
+}
+{
+  const root = new THREE.Group();       // the flight, rocks with the globe
+  globeGroup.add(root);
+  SLEIGH.root = root;
+  const S = new THREE.Group();          // sleigh element, own arc offset
+  S.rotation.order = 'YXZ';
+  S.scale.setScalar(SC);
+  root.add(S);
+  SLEIGH.sleigh = S;
+  SLEIGH.parts.push({g:S, delta:0, dx:0});
+  const SG = new THREE.Group();         // Santa: detachable rider
+  SG.scale.setScalar(SC);
+  root.add(SG);
+  SANTA.sg = SG;
+
+  const mRed   = new THREE.MeshStandardMaterial({color:0x8a1622, roughness:0.35, metalness:0.15});
+  const mGold  = new THREE.MeshStandardMaterial({color:0xd4af5a, roughness:0.3,  metalness:0.85});
+  const mBlack = new THREE.MeshStandardMaterial({color:0x17171c, roughness:0.5});
+  const mCoat  = new THREE.MeshStandardMaterial({color:0xa3212b, roughness:0.65});
+  const mSkin  = new THREE.MeshStandardMaterial({color:0xe8b88a, roughness:0.6});
+  const mWhite = new THREE.MeshStandardMaterial({color:0xf2ede2, roughness:0.8});
+  const mFur   = new THREE.MeshStandardMaterial({color:0x9c7a52, roughness:0.75});
+  const mDark  = new THREE.MeshStandardMaterial({color:0x6b4f36, roughness:0.8});
+  const mNoseD = new THREE.MeshStandardMaterial({color:0x241610, roughness:0.35});
+  const mNoseR = new THREE.MeshStandardMaterial({color:0x8a0000, emissive:0xff0000, emissiveIntensity:8.0});
+  const mLamp  = new THREE.MeshStandardMaterial({color:0x30180a, emissive:0xffb45e, emissiveIntensity:1.8});
+  const mGiftA = new THREE.MeshStandardMaterial({color:0x31456e, roughness:0.55});
+  const mGiftB = new THREE.MeshStandardMaterial({color:0x2e4630, roughness:0.55});
+
+  const V=(x,y,z)=>new THREE.Vector3(x,y,z);
+  const put=(geo,mat,x,y,z,sx,sy,sz,rx=0,ry=0,rz=0,parent=S)=>{
+    const m=new THREE.Mesh(geo,mat); m.position.set(x,y,z);
+    m.scale.set(sx,sy,sz); m.rotation.set(rx,ry,rz); parent.add(m); return m;
+  };
+  const strut=(a,b,r,mat,parent=S)=>{
+    const dir=b.clone().sub(a); const len=dir.length();
+    const m=new THREE.Mesh(GEO.cyl,mat);
+    m.position.copy(a).addScaledVector(dir,0.5);
+    m.quaternion.setFromUnitVectors(V(0,1,0), dir.normalize());
+    m.scale.set(r,len,r); parent.add(m); return m;
+  };
+
+  /* — runners: curled rails with struts — */
+  for(const sx of [-1,1]){
+    const pts=[ V(sx*0.16,0.02,-0.42), V(sx*0.16,0.0,0.05), V(sx*0.16,0.02,0.45),
+                V(sx*0.16,0.10,0.60), V(sx*0.16,0.20,0.58), V(sx*0.16,0.24,0.48) ];
+    const cur=new THREE.CatmullRomCurve3(pts);
+    S.add(new THREE.Mesh(new THREE.TubeGeometry(cur,20,0.018,6), mGold));
+    for(const zz of [-0.30,0.0,0.30])
+      put(GEO.cyl, mBlack, sx*0.16, 0.10, zz, 0.014, 0.18, 0.014);
+  }
+  /* — tub body with gold trim and rivets — */
+  /* floor in two pieces: the rear strip lifts away with the seat so Santa
+     can abseil straight down from his seat without passing through the tub */
+  SLEIGH.tailParts.push(put(GEO.box, mRed, 0, 0.18, -0.285, 0.36, 0.05, 0.33));
+  put(GEO.box, mRed, 0, 0.18, 0.145, 0.36, 0.05, 0.53);            // floor
+  for(const sx of [-1,1]){
+    put(GEO.box, mRed, sx*0.175, 0.28, -0.02, 0.03, 0.22, 0.86);   // sides
+    put(GEO.box, mGold, sx*0.185, 0.395, -0.02, 0.02, 0.018, 0.86);// trim
+    for(let i=0;i<5;i++)
+      put(GEO.sph, mGold, sx*0.185, 0.30, -0.36+i*0.17, 0.011,0.011,0.011);
+  }
+  put(GEO.box, mRed, 0, 0.31, -0.43, 0.36, 0.26, 0.03);            // back
+  put(GEO.box, mGold, 0, 0.445, -0.435, 0.37, 0.018, 0.02);
+  put(GEO.box, mRed, 0, 0.25, 0.41, 0.36, 0.14, 0.03);             // front
+  put(GEO.box, mGold, 0, 0.325, 0.415, 0.37, 0.018, 0.02);
+  /* seat + backrest */
+  SLEIGH.tailParts.push(put(GEO.box, mDark, 0, 0.30, -0.28, 0.28, 0.10, 0.20));
+  put(GEO.box, mDark, 0, 0.44, -0.40, 0.28, 0.24, 0.04);
+  /* rear rack: sack + strap (twice the old size) */
+  put(GEO.sph, mCoat, 0, 0.44, -0.52, 0.30, 0.22, 0.38);
+  put(GEO.torus, mGold, 0, 0.44, -0.52, 0.26, 0.20, 0.26, 0, 0, Math.PI/2);
+  /* stern lantern on a pole */
+  put(GEO.cyl, mBlack, -0.15, 0.52, -0.42, 0.008, 0.30, 0.008);
+  put(GEO.box, mLamp, -0.15, 0.66, -0.42, 0.05, 0.06, 0.05);
+  put(GEO.cone, mGold, -0.15, 0.72, -0.42, 0.045, 0.05, 0.045);
+  put(GEO.torus, mGold, -0.15, 0.76, -0.42, 0.02, 0.02, 0.02, Math.PI/2, 0, 0);
+  /* presents in the tub */
+  put(GEO.box, mGiftA, -0.07, 0.26, 0.10, 0.12, 0.10, 0.12);
+  put(GEO.box, mGiftB,  0.08, 0.25, 0.22, 0.10, 0.08, 0.10);
+  put(GEO.box, mGiftA,  0.06, 0.27, -0.08, 0.09, 0.12, 0.09);
+  for(const [gx,gz,gs] of [[-0.07,0.10,0.125],[0.08,0.22,0.105],[0.06,-0.08,0.095]]){
+    put(GEO.box, mGold, gx, 0.26, gz, 0.02, gs, 0.02);
+    put(GEO.box, mGold, gx, 0.26, gz, gs, 0.02, 0.02);
+  }
+  /* — Santa: detachable rider — */
+  put(GEO.sph, mCoat, 0, 0.10, 0.00, 0.11, 0.13, 0.10, 0,0,0, SG);      // torso
+  put(GEO.cyl, mBlack, 0, 0.06, 0.00, 0.112, 0.035, 0.102, 0,0,0, SG);  // belt
+  put(GEO.box, mGold, 0, 0.06, 0.11, 0.05, 0.04, 0.012, 0,0,0, SG);     // buckle
+  put(GEO.sph, mSkin, 0, 0.245, 0.02, 0.075, 0.075, 0.075, 0,0,0, SG);  // head
+  put(GEO.sph, mWhite, 0, 0.205, 0.065, 0.065, 0.07, 0.06, 0,0,0, SG);  // beard
+  put(GEO.cone, mCoat, 0, 0.325, 0.00, 0.075, 0.15, 0.075, -0.3,0,0, SG); // hat
+  put(GEO.torus, mWhite, 0, 0.275, 0.005, 0.07, 0.07, 0.07, Math.PI/2-0.3, 0, 0, SG);
+  put(GEO.sph, mWhite, 0, 0.36, -0.045, 0.032, 0.032, 0.032, 0,0,0, SG); // pom
+  for(const sx of [-1,1]){
+    /* arms hang from a shoulder pivot so they can tuck in while Santa
+       abseils - tucked arms stay inside the flue width */
+    const pv=new THREE.Group(); pv.position.set(sx*0.09,0.13,0.02); SG.add(pv);
+    strut(V(0,0,0), V(-sx*0.03,-0.06,0.22), 0.028, mCoat, pv);
+    put(GEO.sph, mCoat, -sx*0.03,-0.06,0.23, 0.035,0.035,0.035, 0,0,0, pv);
+    SANTA.armPivots.push(pv);
+  }
+  /* — trace: tow bar to the team — */
+  const TEAM = [[-0.24,1.55,0],[0.24,1.55,0.8],
+                [-0.24,1.15,1.6],[0.24,1.15,2.4],
+                [-0.24,0.75,3.2],[0.24,0.75,4.0],
+                [-0.24,0.35,4.8],[0.24,0.35,5.6]];
+  strut(V(0,0.22,0.42), V(0,0.24,0.60), 0.014, mBlack);   /* tow bar; traces are dynamic */
+  SLEIGH.rope = new THREE.Mesh(GEO.cyl, mDark);            /* abseil rope: seat -> Santa */
+  root.add(SLEIGH.rope);
+  SLEIGH.rope.visible = false;
+
+  /* — reindeer — */
+  const makeDeer=(dx,dz,phase,rud=false)=>{
+    const d=new THREE.Group(); d.rotation.order='YXZ'; d.scale.setScalar(SC);
+    root.add(d);
+    SLEIGH.parts.push({g:d, delta:(dz+0.4)/4.2, dx, deer:true});
+    if(rud) SLEIGH.rud = d;
+    put(GEO.sph, mFur, 0, 0.34, 0, 0.13, 0.12, 0.24, 0,0,0, d);     // barrel
+    put(GEO.sph, mFur, 0, 0.38, 0.16, 0.10, 0.10, 0.10, 0,0,0, d);  // chest
+    put(GEO.cyl, mFur, 0, 0.46, 0.24, 0.05, 0.16, 0.05, -0.5,0,0, d); // neck
+    put(GEO.sph, mFur, 0, 0.55, 0.30, 0.07, 0.07, 0.08, 0,0,0, d);  // head
+    put(GEO.cyl, mDark, 0, 0.53, 0.38, 0.035, 0.09, 0.035, Math.PI/2,0,0, d);
+    if(rud) put(GEO.sph, mNoseR, 0, 0.53, 0.445, 0.05, 0.05, 0.05, 0,0,0, d);
+    else    put(GEO.sph, mNoseD, 0, 0.53, 0.43,  0.028,0.028,0.028, 0,0,0, d);
+    put(GEO.cone, mFur, -0.05, 0.62, 0.28, 0.03, 0.06, 0.03, -0.3,0,0.5, d);
+    put(GEO.cone, mFur,  0.05, 0.62, 0.28, 0.03, 0.06, 0.03, -0.3,0,-0.5, d);
+    for(const sx of [-1,1]){
+      const ax=sx*0.04;
+      strut(V(ax,0.62,0.28), V(ax+sx*0.05,0.78,0.24), 0.011, mDark, d);
+      strut(V(ax+sx*0.03,0.70,0.26), V(ax+sx*0.10,0.76,0.32), 0.008, mDark, d);
+      strut(V(ax+sx*0.045,0.76,0.25), V(ax+sx*0.09,0.84,0.20), 0.008, mDark, d);
+      strut(V(ax+sx*0.05,0.78,0.24), V(ax+sx*0.06,0.86,0.28), 0.007, mDark, d);
+    }
+    put(GEO.cone, mWhite, 0, 0.40, -0.24, 0.035, 0.07, 0.035, 0.9,0,0, d); // tail
+    put(GEO.torus, mGold, 0, 0.46, 0.24, 0.06, 0.06, 0.06, Math.PI/2-0.5,0,0, d); // collar
+    put(GEO.box, mRed, 0, 0.455, 0.02, 0.14, 0.05, 0.10, 0,0,0, d);   // back pad
+    put(GEO.box, mGold, 0, 0.48, 0.02, 0.145, 0.012, 0.105, 0,0,0, d);
+    for(const [sx,sz] of [[-1,0.14],[1,0.14],[-1,-0.14],[1,-0.14]]){
+      const lg=new THREE.Group(); lg.position.set(sx*0.08,0.30,sz); d.add(lg);
+      const leg=new THREE.Mesh(GEO.cyl,mDark); leg.scale.set(0.022,0.26,0.022);
+      leg.position.y=-0.13; lg.add(leg);
+      const ho=new THREE.Mesh(GEO.cyl,mBlack); ho.scale.set(0.026,0.05,0.026);
+      ho.position.y=-0.26; lg.add(ho);
+      SLEIGH.legs.push({g:lg, ph: phase + (sx>0?0:Math.PI) + (sz>0?Math.PI/2:-Math.PI/2)});
+    }
+  };
+  for(const [dx,dz,ph] of TEAM) makeDeer(dx,dz,ph);
+  makeDeer(0, 2.05, 0.4, true);   /* Rudolph, right out front */
+
+  /* dynamic traces + reins: re-aimed every frame so the whole team follows
+     the curve of its circle, exactly like the train on its ring */
+  const mkTrace=(ga,gb,al,bl,r,mat,va,val)=>{
+    const m=new THREE.Mesh(GEO.cyl,mat); root.add(m);
+    SLEIGH.traces.push({m, ga, gb, al, bl, r, va:va||null, val:val||null});
+  };
+  for(const P of SLEIGH.parts){
+    if(!P.deer) continue;
+    mkTrace(S, P.g, V(0,0.24,0.60), V(0,0.46,0.24), 0.009, mBlack);
+  }
+  mkTrace(SANTA.sg, SLEIGH.rud, V(-0.06,0.07,0.25), V(0,0.46,0.24), 0.006, mDark, S, V(-0.06,0.41,-0.05));
+  mkTrace(SANTA.sg, SLEIGH.rud, V( 0.06,0.07,0.25), V(0,0.46,0.24), 0.006, mDark, S, V( 0.06,0.41,-0.05));
+}
+
+/* ============================================================
    19.  POST-PROCESSING
 ============================================================ */
 /* ============================================================
@@ -2929,6 +3134,193 @@ function animate(){
     for(const rod of TRAIN.rods){ rod.position.x = px; rod.position.y = py; }
     TRAIN.loco.updateMatrixWorld(true);
     TRAIN.src.set(0.55, 0.78, 0).applyMatrix4(TRAIN.loco.matrixWorld);
+  }
+
+  /* Santa's sleigh: every element rides its own arc of the circle, so the
+     team curves through turns exactly like the train on its ring. For a
+     chimney visit the whole rig keeps flying its arc while the circle
+     spirals down over the chimney - a natural continuation, no snapping. */
+  if(SLEIGH.root){
+    const bank0=0.30+Math.sin(t*0.9)*0.06;
+    const pitch=-0.06+Math.cos(t*0.5)*0.10;
+    const bob=Math.sin(t*5.2)*0.03;
+    const RR=4.2, lim=GLOBE_R-1.1, VRATE=1.1, INNER=3.2;
+    const placeFlight=(ang,radB,y,bk,pt)=>{
+      for(const P of SLEIGH.parts){
+        const ak=ang+P.delta;
+        const rad=radB+P.dx*SC;
+        let px=Math.sin(ak)*rad, pz=Math.cos(ak)*rad;
+        const dvx=px-GLOBE_C.x, dvy=y-GLOBE_C.y, dvz=pz-GLOBE_C.z;
+        const dl=Math.hypot(dvx,dvy,dvz);
+        if(dl>lim){ const s=lim/dl; px*=s; pz*=s; }
+        P.g.position.set(px, y+bob, pz);
+        P.g.rotation.y=ak+Math.PI/2;
+        P.g.rotation.z=-bk;   /* negative: lean INTO the leftward turn */
+        P.g.rotation.x=pt;
+      }
+    };
+    const sg = SANTA.sg;
+    if(SANTA.mode==='ride'){
+      SLEIGH.angle += 0.19*sdt;
+      SANTA_OUT = false;
+      placeFlight(SLEIGH.angle, RR, 14.2+Math.sin(t*0.5)*1.15, bank0, pitch);
+      SLEIGH.root.updateMatrixWorld(true);
+      sg.position.copy(sleighSeat(new THREE.Vector3()));
+      SLEIGH.sleigh.getWorldQuaternion(sg.quaternion);
+      if(t > SANTA.next && VISIT_TARGETS.length===2){
+        /* fixed tour: the third house after the clock tower, then the next */
+        const [sa, sb] = VISIT_TARGETS;
+        const a0=SLEIGH.angle;
+        const fwd=(from,to)=>(((to-from)%(2*Math.PI))+2*Math.PI)%(2*Math.PI);
+        const aA=Math.atan2(sa.x, sa.z), aB=Math.atan2(sb.x, sb.z);
+        let gapAB=fwd(aA,aB);
+        if(gapAB>Math.PI) gapAB-=2*Math.PI;   /* B effectively level with A */
+        const dAng=fwd(a0,aA)+2*Math.PI;      /* always at least one full lap in */
+        VISIT.t=0;
+        VISIT.legs=[
+          {cx:sa.x, cz:sa.z, tipY:sa.y, rChim:Math.hypot(sa.x,sa.z)},
+          {cx:sb.x, cz:sb.z, tipY:sb.y, rChim:Math.hypot(sb.x,sb.z)},
+        ];
+        VISIT.angA=a0+dAng;
+        VISIT.ang0=a0;
+        VISIT.dAng=dAng;
+        VISIT.gapAB=gapAB;
+        VISIT.T0=dAng/VRATE;
+        VISIT.yNow=14.2+Math.sin(t*0.5)*1.15;
+        SANTA.mode='visit';
+      }
+    } else {
+      VISIT.t += sdt;
+      const vt=VISIT.t;
+      const [LA,LB]=VISIT.legs;
+      const T0=VISIT.T0;
+      const yH=LA.tipY+0.9;
+      /* per-leg Santa windows: detach, down the flue, wait, up, back in */
+      const aDet=T0+1.6, aBot=aDet+2.2, aUp=aBot+1.5, aBack=aUp+2.2;
+      const hop0=aBack, hop1=hop0+2.2;          /* same-altitude glide A -> B */
+      const bDet=hop1+1.6, bBot=bDet+2.2, bUp=bBot+1.5, bBack=bUp+2.2;
+      const climb0=bBack, climb1=climb0+4.0;
+      const sm=x=>{x=Math.min(1,Math.max(0,x));return x*x*(3-2*x);};
+      /* cubic Hermite angle profile: start/end angular rates m0,m1 so the
+         dive eases off the cruise rate and eases into the hover stop */
+      const herm=(s,m0,m1)=>{const q=s*s;return m0*(q*s-2*q+s)+(-2*q*s+3*q)+m1*(q*s-q);};
+      let radB, y, bk=0, pt=0;
+      if(vt<T0){
+        /* spiral in inside the building ring, sink to the hover altitude,
+           then steer back out to arrive over the first chimney - the towers
+           at the ring are never crossed below their tops */
+        SLEIGH.angle=VISIT.ang0+VISIT.dAng*herm(vt/T0, 0.19*T0/VISIT.dAng, 0);
+        if(vt<T0*0.55){
+          radB=RR+(INNER-RR)*sm(vt/(T0*0.55));
+        } else {
+          radB=INNER+(LA.rChim-INNER)*sm((vt-T0*0.55)/(T0*0.45));
+        }
+        y=VISIT.yNow+(yH-VISIT.yNow)*sm(vt/(T0*0.8));
+        bk=0.42; pt=-0.14;
+      } else if(vt<hop0){
+        /* hover over the first chimney, level out */
+        SLEIGH.angle=VISIT.angA;
+        radB=LA.rChim;
+        bk=0.42*Math.max(0,1-(vt-T0)/0.5);
+        y=yH+bob*0.5;
+      } else if(vt<hop1){
+        /* fly forwards to the next chimney at the same altitude */
+        const u=sm((vt-hop0)/(hop1-hop0));
+        SLEIGH.angle=VISIT.angA+VISIT.gapAB*u;
+        radB=LA.rChim+(LB.rChim-LA.rChim)*u;
+        y=yH+bob*0.5;
+        bk=0.10+0.24*Math.sin(u*Math.PI);
+      } else if(vt<climb0){
+        /* hover over the second chimney, level out */
+        SLEIGH.angle=VISIT.angA+VISIT.gapAB;
+        radB=LB.rChim;
+        bk=0.42*Math.max(0,1-(vt-hop1)/0.5);
+        y=yH+bob*0.5;
+      } else {
+        /* climb clear of the roofs first, tuck in above the tower tops,
+           then glide out into the cruise circle - the angular speed eases
+           from the hover stop back up to the cruise rate */
+        const s=Math.min(1,(vt-climb0)/4.0);
+        const climbAng=VRATE*4.0;
+        SLEIGH.angle=VISIT.angA+VISIT.gapAB+climbAng*herm(s,0,0.19*4.0/climbAng);
+        const cruise=14.2+Math.sin(t*0.5)*1.15;
+        if(s<0.55){
+          const u=sm(s/0.55);
+          radB=LB.rChim+(INNER-LB.rChim)*u;
+          y=yH+(14.0-yH)*u;
+          bk=0.42*u; pt=-0.08*u;
+        } else {
+          const u=sm((s-0.55)/0.45);
+          radB=INNER+(RR-INNER)*u;
+          y=14.0+(cruise-14.0)*u;
+          bk=0.42; pt=-0.08;
+        }
+      }
+      placeFlight(SLEIGH.angle, radB, y, bk, pt);
+      /* slide the rigid rig sideways so Santa's seat sits exactly over the
+         flue mouth - his rope drop is then a true vertical */
+      const yawS=SLEIGH.sleigh.rotation.y;
+      let wSeat;
+      if(vt<T0) wSeat=sm((vt-T0*0.7)/(T0*0.3));
+      else if(vt<hop0) wSeat=1;
+      else if(vt<hop1) wSeat=1-sm((vt-hop0)/0.9);
+      else if(vt<climb0) wSeat=sm((vt-hop1)/0.9);
+      else wSeat=1-sm((vt-climb0)/1.2);
+      const ox=0.384*Math.sin(yawS)*wSeat, oz=0.384*Math.cos(yawS)*wSeat;
+      for(const P of SLEIGH.parts){ P.g.position.x+=ox; P.g.position.z+=oz; }
+      SLEIGH.root.updateMatrixWorld(true);
+      const outA=vt>=aDet && vt<aBack;
+      const outB=vt>=bDet && vt<bBack;
+      SANTA_OUT = outA || outB;
+      /* Santa: rides in and hovers, then abseils straight down the flue of
+         whichever chimney he is over, waits, climbs back up and into the
+         sleigh - twice per visit */
+      if(!SANTA_OUT){
+        sg.position.copy(sleighSeat(new THREE.Vector3()));
+        SLEIGH.sleigh.getWorldQuaternion(sg.quaternion);
+      } else {
+        const L=outA?LA:LB;
+        const det=outA?aDet:bDet, bot=outA?aBot:bBot,
+              up=outA?aUp:bUp, back=outA?aBack:bBack;
+        sg.quaternion.identity();
+        sg.rotation.z=Math.sin(t*1.7)*0.05;
+        const seat=sleighSeat(new THREE.Vector3());
+        const cx=L.cx, cz=L.cz;
+        /* pure vertical: rope tied at the seat, straight down the flue,
+           no forward or backward motion at all */
+        const Pmid=new THREE.Vector3(cx, L.tipY+0.2, cz);
+        const Pin=new THREE.Vector3(cx, L.tipY-0.6, cz);
+        const W=[seat, Pmid, Pin];
+        let tt;
+        if(vt<bot) tt=(vt-det)/2.2;
+        else if(vt<up) tt=null;
+        else tt=1-(vt-up)/2.2;
+        if(tt===null) sg.position.copy(Pin);
+        else {
+          const f2=Math.min(0.999,Math.max(0,tt))*2;
+          const i=Math.floor(f2), s=f2-i, e=s*s*(3-2*s);
+          sg.position.lerpVectors(W[i], W[i+1], e);
+        }
+      }
+      if(vt>=climb1){ SANTA.mode='ride'; SANTA.t=0; SANTA.next=t+R(26,42); }
+    }
+    for(const L of SLEIGH.legs) L.g.rotation.x = 0.35 + Math.sin(t*5.2+L.ph)*0.55;
+    for(const pv of SANTA.armPivots) pv.rotation.x = SANTA_OUT ? 1.9 : 0;
+    for(const m of SLEIGH.tailParts) m.visible = !SANTA_OUT;
+    SLEIGH.root.updateMatrixWorld(true);
+    for(const T of SLEIGH.traces){
+      const useV = SANTA_OUT && T.va;
+      const av=(useV?T.va:T.ga).localToWorld((useV?T.val:T.al).clone());
+      const bv=T.gb.localToWorld(T.bl.clone());
+      SLEIGH.root.worldToLocal(av); SLEIGH.root.worldToLocal(bv);
+      setStrut(T.m, av, bv, T.r);
+    }
+    if(SANTA_OUT){
+      const top=sleighSeat(new THREE.Vector3());
+      const bot=new THREE.Vector3(); SANTA.sg.getWorldPosition(bot); bot.y+=0.30*SC;
+      setStrut(SLEIGH.rope, top, bot, 0.007);
+      SLEIGH.rope.visible=true;
+    } else SLEIGH.rope.visible=false;
   }
 
   /* chimney smoke */
