@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Showcase</title>
+<style>
+  :root {
+    --bg: #e8eaee;
+    --card: #ffffff;
+    --ink: #1a1e27;
+    --muted: #5d6574;
+    --line: #d3d7de;
+    --accent: #2b4fd8;
+    --accent-ink: #ffffff;
+    --scrim: rgba(14, 17, 24, 0.72);
+    --speed: 0.34s;
+    color-scheme: light;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12151b;
+      --card: #1b2029;
+      --ink: #eceef2;
+      --muted: #98a0af;
+      --line: #2c3340;
+      --accent: #7f9bff;
+      --accent-ink: #0e1220;
+      --scrim: rgba(0, 0, 0, 0.78);
+      color-scheme: dark;
+    }
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--ink);
+    font: 16px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  body.locked { overflow: hidden; }
+
+  .page { max-width: 1440px; margin: 0 auto; padding: clamp(20px, 4vw, 56px); }
+
+  .intro { margin-bottom: clamp(20px, 3vw, 36px); max-width: 60ch; }
+  .intro h1 { margin: 0 0 4px; font-size: clamp(1.6rem, 3vw, 2.2rem); line-height: 1.15; letter-spacing: -0.02em; }
+  .intro p { margin: 0; color: var(--muted); }
+
+  /* Grid */
+  .grid {
+    display: grid;
+    gap: clamp(14px, 2vw, 24px);
+    grid-template-columns: 1fr;
+  }
+  @media (min-width: 620px)  { .grid { grid-template-columns: repeat(2, 1fr); } }
+  @media (min-width: 1040px) { .grid { grid-template-columns: repeat(4, 1fr); } }
+
+  /* The cell holds the grid space while its card is expanded */
+  .cell { position: relative; aspect-ratio: 4 / 3; }
+
+  .card {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .card.lifted {
+    z-index: 30;
+    border-radius: 12px;
+    box-shadow: 0 24px 80px rgba(0, 0, 0, 0.45);
+    transition:
+      top var(--speed) cubic-bezier(.2, .8, .2, 1),
+      left var(--speed) cubic-bezier(.2, .8, .2, 1),
+      width var(--speed) cubic-bezier(.2, .8, .2, 1),
+      height var(--speed) cubic-bezier(.2, .8, .2, 1);
+  }
+
+  .bar {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    height: 44px;
+    padding: 0 6px 0 14px;
+    border-bottom: 1px solid var(--line);
+  }
+  .bar h2 {
+    margin: 0;
+    font-size: 0.9rem;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .toggle {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--ink);
+    cursor: pointer;
+  }
+  .toggle:hover { background: var(--accent); color: var(--accent-ink); }
+  .toggle:focus-visible, .hit:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .toggle svg { width: 18px; height: 18px; }
+  .toggle .i-close { display: none; }
+  .card.is-open .toggle .i-expand { display: none; }
+  .card.is-open .toggle .i-close { display: block; }
+
+  /* Preview area */
+  .view { position: relative; flex: 1; min-height: 0; overflow: hidden; background: #fff; }
+  .view iframe {
+    position: absolute;
+    top: 0; left: 0;
+    border: 0;
+    background: #fff;
+    transform-origin: 0 0;
+    pointer-events: none;   /* thumbnails are previews only */
+  }
+  .card.is-open .view iframe { pointer-events: auto; }
+
+  /* Click anywhere on a thumbnail to expand it */
+  .hit {
+    position: absolute;
+    inset: 0;
+    border: 0;
+    padding: 0;
+    background: transparent;
+    cursor: zoom-in;
+  }
+  .card.is-open .hit { display: none; }
+
+  .backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 20;
+    background: var(--scrim);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity var(--speed) ease;
+  }
+  .backdrop.on { opacity: 1; pointer-events: auto; }
+
+  @media (prefers-reduced-motion: reduce) {
+    :root { --speed: 0s; }
+  }
+</style>
+</head>
+<body>
+  <main class="page">
+    <header class="intro">
+      <h1>Showcase</h1>
+      <p>Eight standalone pages. Select a preview to open it at full size.</p>
+    </header>
+    <section class="grid" id="grid" aria-label="Page previews"></section>
+  </main>
+  <div class="backdrop" id="backdrop"></div>
+
+<script>
+  // ---- Edit this list: each entry is one grid square. ----
+  // "label" is the text shown in that square's header (and used for screen readers).
+  // "url" is the page loaded into the square.
+  const PAGES = [
+    { label: "Qwen4 35B A3B Q6 low", url: "https://andrewmk.github.io/qwen4-35b-q6-low.html" },
+    { label: "Qwen4 35B A3B Q6 high", url: "https://andrewmk.github.io/qwen4-35b-q6-high.html" },
+    { label: "Qwen4 35B A3B Q6 xhigh", url: "https://andrewmk.github.io/snow-globe-qwen4-35b-a3b-UD-Q6-K.html" },
+    { label: "Qwen4 35B A3B NVFP4 xhigh", url: "https://andrewmk.github.io/qwen4-35b-a3b-nvfp4-basalt.html" },
+    { label: "Qwen 3.8 27B Q6 low", url: "https://andrewmk.github.io/qwen3.8-27b-q6-low.html" },
+    { label: "Qwen 3.8 27B Q6 medium", url: "https://andrewmk.github.io/qwen3.8-27b-q6-medium.html" },
+    { label: "Qwen 3.8 27B Q6 xhigh", url: "https://andrewmk.github.io/snow-globe-qwen3.8-27b-UD-Q6-K.html" },
+    { label: "Qwen4 35B A3B Q6 xhigh (RT)", url: "https://andrewmk.github.io/qwen4-35b-q6-rt-extrahigh.html" }
+  ];
+
+  // Width the thumbnails render at before being scaled down to fit the tile
+  const PREVIEW_WIDTH = 1280;
+
+  const grid = document.getElementById("grid");
+  const backdrop = document.getElementById("backdrop");
+  let current = null;
+  let closeTimer = null;
+
+  const ICON_EXPAND = '<svg class="i-expand" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>';
+  const ICON_CLOSE = '<svg class="i-close" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>';
+
+  PAGES.forEach((page) => {
+    const cell = document.createElement("div");
+    cell.className = "cell";
+    cell.innerHTML =
+      '<article class="card">' +
+        '<header class="bar"><h2></h2>' +
+          '<button class="toggle" type="button">' + ICON_EXPAND + ICON_CLOSE + '</button>' +
+        '</header>' +
+        '<div class="view">' +
+          '<iframe loading="lazy" tabindex="-1"></iframe>' +
+          '<button class="hit" type="button"></button>' +
+        '</div>' +
+      '</article>';
+
+    const card = cell.firstChild;
+    const iframe = card.querySelector("iframe");
+    const toggle = card.querySelector(".toggle");
+    const hit = card.querySelector(".hit");
+
+    card.querySelector("h2").textContent = page.label;
+    iframe.src = page.url;
+    iframe.title = page.label;
+    toggle.setAttribute("aria-label", "Expand " + page.label);
+    hit.setAttribute("aria-label", "Expand " + page.label);
+
+    toggle.addEventListener("click", () => (card === current ? close() : open(card)));
+    hit.addEventListener("click", () => open(card));
+
+    new ResizeObserver(() => layoutFrame(card)).observe(card.querySelector(".view"));
+    grid.appendChild(cell);
+  });
+
+  // Thumbnail: render at desktop width and scale down. Expanded: render 1:1.
+  function layoutFrame(card) {
+    const view = card.querySelector(".view");
+    const frame = card.querySelector("iframe");
+    const w = view.clientWidth, h = view.clientHeight;
+    if (card.classList.contains("is-open")) {
+      frame.style.width = w + "px";
+      frame.style.height = h + "px";
+      frame.style.transform = "none";
+    } else {
+      const scale = w / PREVIEW_WIDTH;
+      frame.style.width = PREVIEW_WIDTH + "px";
+      frame.style.height = (h / scale) + "px";
+      frame.style.transform = "scale(" + scale + ")";
+    }
+  }
+
+  function targetRect() {
+    const m = Math.round(Math.max(12, Math.min(40, window.innerWidth * 0.03)));
+    return { top: m, left: m, width: window.innerWidth - m * 2, height: window.innerHeight - m * 2 };
+  }
+
+  function setRect(card, r) {
+    card.style.top = r.top + "px";
+    card.style.left = r.left + "px";
+    card.style.width = r.width + "px";
+    card.style.height = r.height + "px";
+  }
+
+  function open(card) {
+    if (current) return;
+    clearTimeout(closeTimer);
+    current = card;
+    const cell = card.parentElement;
+    const r = cell.getBoundingClientRect();
+
+    card.style.position = "fixed";
+    card.style.inset = "auto";
+    setRect(card, r);
+    card.offsetWidth; // commit the starting position before animating
+
+    card.classList.add("lifted", "is-open");
+    backdrop.classList.add("on");
+    document.body.classList.add("locked");
+    grid.querySelectorAll(".cell").forEach((c) => { if (c !== cell) c.inert = true; });
+    setRect(card, targetRect());
+
+    const toggle = card.querySelector(".toggle");
+    toggle.setAttribute("aria-label", "Close " + card.querySelector("h2").textContent);
+    toggle.focus({ preventScroll: true });
+  }
+
+  function close() {
+    if (!current) return;
+    const card = current;
+    const cell = card.parentElement;
+    current = null;
+
+    card.classList.remove("is-open");
+    backdrop.classList.remove("on");
+    setRect(card, cell.getBoundingClientRect());
+
+    const toggle = card.querySelector(".toggle");
+    toggle.setAttribute("aria-label", "Expand " + card.querySelector("h2").textContent);
+
+    const ms = parseFloat(getComputedStyle(card).transitionDuration) * 1000 || 0;
+    closeTimer = setTimeout(() => {
+      card.classList.remove("lifted");
+      card.removeAttribute("style");
+      document.body.classList.remove("locked");
+      grid.querySelectorAll(".cell").forEach((c) => { c.inert = false; });
+      toggle.focus({ preventScroll: true });
+    }, ms + 30);
+  }
+
+  backdrop.addEventListener("click", close);
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
+  window.addEventListener("resize", () => { if (current) setRect(current, targetRect()); });
+</script>
+</body>
+</html>
