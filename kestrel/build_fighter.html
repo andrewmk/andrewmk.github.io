@@ -10,7 +10,8 @@
   *{box-sizing:border-box}
   html,body{margin:0;height:100%;background:#0a0c10;overflow:hidden;
     font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--ink)}
-  #view{position:fixed;inset:0;width:100%;height:100%;display:block}
+  #view{position:fixed;inset:0;width:100%;height:100%;display:block;cursor:grab;touch-action:none}
+  #view.dragging{cursor:grabbing}
   #hud{position:fixed;left:14px;bottom:14px;z-index:5;user-select:none}
   #hud.hidden{display:none}
   .panel{background:rgba(12,16,22,.82);border:1px solid var(--edge);border-radius:8px;
@@ -24,6 +25,8 @@
   button.on{background:#123039;border-color:var(--hot);color:#d9fbff}
   .stats{color:var(--dim);font-size:11px;border-top:1px solid var(--edge);padding-top:7px;margin-top:3px}
   .stats b{color:#a9b9cc;font-weight:400}
+  .hint{color:var(--dim);font-size:10.5px;letter-spacing:.05em;margin:0 0 7px}
+  .hint b{color:#8fd8e8;font-weight:400}
   #err{position:fixed;left:14px;top:14px;color:#ff9a9a;z-index:9;white-space:pre-wrap;max-width:70ch}
 </style>
 </head>
@@ -40,6 +43,7 @@
       <button data-anim="bankR">Bank Right</button>
     </div>
     <div class="row" id="viewRow"></div>
+    <p class="hint">drag to orbit &middot; scroll to zoom &middot; double-click to reset<span id="camFree" hidden> &middot; <b>free camera</b></span></p>
     <div class="stats" id="stats"></div>
   </div>
 </div>
@@ -121,7 +125,7 @@ function roundedLoop(pts2, radius, seg = 3) {
    A Spec gathers triangles, each tagged with one of six material slots. toGeometry()
    then splits vertices across creases (hard-surface shading) and emits one geometry
    group per material, so a single mesh can carry several material zones.            */
-const MAT = { HULL: 0, DARK: 1, ACC: 2, MET: 3, GLASS: 4, GLOW: 5 };
+const MAT = { HULL: 0, DARK: 1, ACC: 2, MET: 3, GLASS: 4, GLOW: 5, FAST: 6 };
 
 class Spec {
   constructor() { this.pos = []; this.a = []; this.idx = []; this.mat = []; }
@@ -262,9 +266,11 @@ function toGeometry(spec, opt = {}) {
     const l = Math.hypot(sx, sy, sz) || 1, out = [sx / l, sy / l, sz / l];
     cache.set(key, out); return out;
   };
-  const pos = [], nor = [], col = [], groups = [];
+  const pos = [], nor = [], col = [], ship = [], groups = [];
   const vc = !!opt.vertexColors;
-  for (let m = 0; m < 6; m++) {
+  // Iterate every material slot rather than a fixed count, so adding a slot cannot
+  // silently drop the geometry tagged with it.
+  for (let m = 0; m < MATS.length; m++) {
     const tris = [];
     for (let t = 0; t < nt; t++) if (M[t] === m) tris.push(t);
     if (!tris.length) continue;
@@ -273,6 +279,9 @@ function toGeometry(spec, opt = {}) {
       const vi = I[t * 3 + k], n = cornerN(t, k);
       pos.push(P[vi * 3], P[vi * 3 + 1], P[vi * 3 + 2]);
       nor.push(n[0], n[1], n[2]);
+      // Ship-space coordinate, captured before any pivot is baked out of the
+      // geometry. Used by the weathering shader as a stable sampling frame.
+      ship.push(P[vi * 3], P[vi * 3 + 1], P[vi * 3 + 2]);
       if (vc) { const a = spec.a[vi]; col.push(a, a, a, a); }
     }
     groups.push({ start, count: tris.length * 3, m });
@@ -281,19 +290,233 @@ function toGeometry(spec, opt = {}) {
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
   g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
   if (vc) g.setAttribute('color', new THREE.Float32BufferAttribute(col, 4));
+  g.setAttribute('aShip', new THREE.Float32BufferAttribute(ship, 3));
   for (const grp of groups) g.addGroup(grp.start, grp.count, grp.m);
   g.computeBoundingSphere();
   return g;
+}
+
+
+/* --------------------------------------------------- greeble placement helpers ----
+   Greebles are emitted straight into a Spec in ship-space coordinates, then
+   attachDetail() converts them into the target part's local frame. They therefore
+   ride along with whichever part they belong to.                                  */
+
+/** Orthonormal frame at a surface point: n is the normal, t the preferred tangent. */
+function frameAt(p, n, t) {
+  const nn = n.clone().normalize();
+  const tt = t.clone().addScaledVector(nn, -t.dot(nn));
+  if (tt.lengthSq() < 1e-10) { tt.set(1, 0, 0); tt.addScaledVector(nn, -nn.x); }
+  if (tt.lengthSq() < 1e-10) { tt.set(0, 0, 1); tt.addScaledVector(nn, -nn.z); }
+  tt.normalize();
+  const b = new THREE.Vector3().crossVectors(nn, tt).normalize();
+  return { p: p.clone(), n: nn, t: tt, b: b };
+}
+
+/** Outward normal of a parametric surface fn(u,v) by central differences. */
+function surfNormal(fn, u, v, ref) {
+  const e = 4e-3;
+  const du = fn(Math.min(u + e, 1), v).sub(fn(Math.max(u - e, 0), v));
+  const dv = fn(u, Math.min(v + e, 1)).sub(fn(u, Math.max(v - e, 0)));
+  const n = new THREE.Vector3().crossVectors(du, dv).normalize();
+  if (!isFinite(n.x) || n.lengthSq() < 0.5) n.set(0, 1, 0);
+  if (ref) { const p = fn(u, v); if (n.dot(p.clone().sub(ref)) < 0) n.negate(); }
+  return n;
+}
+
+const _ga = new THREE.Vector3();
+
+/** Oriented box centred on p, half sizes measured along the frame's t / n / b axes. */
+function boxOn(spec, fr, ht, hn, hb, mats) {
+  const base = spec.pos.length / 3;
+  for (const sy of [-1, 1]) for (const sn of [-1, 1]) for (const sb of [-1, 1]) {
+    _ga.copy(fr.t).multiplyScalar(sy * ht)
+      .addScaledVector(fr.n, sn * hn)
+      .addScaledVector(fr.b, sb * hb);
+    spec.v(fr.p.x + _ga.x, fr.p.y + _ga.y, fr.p.z + _ga.z);
+  }
+  // index layout: i = along tangent, j = along normal, k = along bitangent
+  const P = (i, j, k) => base + i * 4 + j * 2 + k;
+  spec.quad(P(0,0,0), P(1,0,0), P(1,1,0), P(0,1,0), mats.side);
+  spec.quad(P(0,0,1), P(0,1,1), P(1,1,1), P(1,0,1), mats.side);
+  spec.quad(P(0,0,0), P(0,0,1), P(1,0,1), P(1,0,0), mats.side);
+  spec.quad(P(0,1,0), P(1,1,0), P(1,1,1), P(0,1,1), mats.cap);
+  spec.quad(P(0,0,0), P(0,1,0), P(0,1,1), P(0,0,1), mats.side);
+  spec.quad(P(1,0,0), P(1,0,1), P(1,1,1), P(1,1,0), mats.side);
+}
+
+/** Raised cover plate lying on the surface, with its own thin slab underneath. */
+function plateOn(spec, fr, hx, hz, thick, mats) {
+  const base = fr.p.clone().addScaledVector(fr.n, thick * 0.5 - 0.004);
+  boxOn(spec, { p: base, n: fr.n, t: fr.t, b: fr.b }, hx, thick * 0.5, hz, mats);
+}
+
+/** Low prism rivet or bolt head standing off the surface. */
+function rivetOn(spec, fr, rad, hgt, mats, sides) {
+  const n = sides || 6;
+  const base = spec.pos.length / 3;
+  const c0 = fr.p.clone().addScaledVector(fr.n, -hgt * 0.55);
+  const c1 = fr.p.clone().addScaledVector(fr.n, hgt);
+  const ring = (c, k) => {
+    const out = [];
+    for (let i = 0; i < n; i++) {
+      const a = i / n * Math.PI * 2;
+      _ga.copy(fr.t).multiplyScalar(Math.cos(a) * k).addScaledVector(fr.b, Math.sin(a) * k);
+      out.push(spec.v(c.x + _ga.x, c.y + _ga.y, c.z + _ga.z));
+    }
+    return out;
+  };
+  const r0 = ring(c0, rad), r1 = ring(c1, rad * 0.70);
+  const k1 = spec.v(c1.x, c1.y, c1.z);
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    spec.quad(r0[i], r0[j], r1[j], r1[i], mats.side);
+    spec.tri(k1, r1[i], r1[j], mats.cap);
+  }
+}
+
+/** Attach a detail mesh to a part, converting ship space into the part's frame. */
+function attachDetail(g, spec, name, opt = {}) {
+  if (opt.solid !== false) orientOutward(spec);
+  const mesh = new THREE.Mesh(toGeometry(spec, opt.geom || {}), MATS);
+  mesh.name = name;
+  if (opt.order) mesh.renderOrder = opt.order;
+  // bakePivot() has already run, so the group carries the pivot offset. Only
+  // `position` is moved; the aShip attribute keeps its ship-space values.
+  const inv = new THREE.Matrix4().makeTranslation(-g.position.x, -g.position.y, -g.position.z);
+  mesh.geometry.applyMatrix4(inv);
+  mesh.geometry.computeBoundingSphere();
+  g.add(mesh);
+  return mesh;
 }
 
 /* --------------------------------------------------------------- materials -------- */
 const HullMat = new THREE.MeshStandardMaterial({ name: 'HullCeramic', color: 0x808b99, metalness: 0.32, roughness: 0.44, envMapIntensity: 1.00 });
 const DarkMat = new THREE.MeshStandardMaterial({ name: 'UndersideSlate', color: 0x1b2027, metalness: 0.50, roughness: 0.62, envMapIntensity: 0.70 });
 const AccentMat = new THREE.MeshStandardMaterial({ name: 'MarkingAmber', color: 0xef6f14, metalness: 0.10, roughness: 0.46, envMapIntensity: 0.85 });
-const MetalMat = new THREE.MeshStandardMaterial({ name: 'MachinedAlloy', color: 0x6b737d, metalness: 0.94, roughness: 0.27, envMapIntensity: 1.3 });
+const MetalMat = new THREE.MeshStandardMaterial({ name: 'MachinedAlloy', color: 0x6b737d, metalness: 0.80, roughness: 0.38, envMapIntensity: 0.95 });
+// Fasteners are painted over like the skin they sit in; only a slight tone break
+// and a touch more sheen separate them from the surrounding panel.
+const FastMat = new THREE.MeshStandardMaterial({ name: 'PaintedFastener', color: 0x79828e, metalness: 0.22, roughness: 0.66, envMapIntensity: 0.42 });
 const GlassMat = new THREE.MeshPhysicalMaterial({ name: 'CanopyGlass', color: 0x0a2a34, metalness: 0.0, roughness: 0.05, transparent: true, opacity: 0.44, clearcoat: 1.0, clearcoatRoughness: 0.04, envMapIntensity: 2.4, depthWrite: false, side: THREE.DoubleSide });
 const GlowMat = new THREE.MeshStandardMaterial({ name: 'ExhaustGlow', color: 0x000000, emissive: new THREE.Color(0x93f2ff), emissiveIntensity: 2.4, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, vertexColors: true, side: THREE.DoubleSide });
-const MATS = [HullMat, DarkMat, AccentMat, MetalMat, GlassMat, GlowMat];
+const MATS = [HullMat, DarkMat, AccentMat, MetalMat, GlassMat, GlowMat, FastMat];
+
+/* ------------------------------------------------------------ weathering ----------
+   Triplanar grime, aft oil streaking and nozzle heat bloom, injected into the four
+   opaque PBR materials. Sampled from the aShip attribute (ship space, pivot already
+   compensated), so weathering stays put on a part that animates and lines up across
+   part boundaries. No UVs and no image assets.                                    */
+function weather(mat, seed, opt = {}) {
+  const o = Object.assign({ streak: 1.0, scorch: 0.0, grain: 1.0, tone: 0.055 }, opt);
+  mat.onBeforeCompile = (sh) => {
+    sh.uniforms.uWSeed = { value: seed };
+    sh.uniforms.uWStreak = { value: o.streak };
+    sh.uniforms.uWScorch = { value: o.scorch };
+    sh.uniforms.uWGrain = { value: o.grain };
+    sh.uniforms.uWTone = { value: o.tone };
+
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute vec3 aShip;\nvarying vec3 vShip;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\n  vShip = aShip;');
+
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', `#include <common>
+varying vec3 vShip;
+uniform float uWSeed, uWStreak, uWScorch, uWGrain, uWTone;
+float wH(vec3 p){
+  p = fract(p * 0.3183099 + vec3(0.11, 0.17, 0.13));
+  p *= 17.0;
+  return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+}
+float wN(vec3 x){
+  vec3 i = floor(x), f = fract(x);
+  f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(mix(wH(i + vec3(0,0,0)), wH(i + vec3(1,0,0)), f.x),
+                 mix(wH(i + vec3(0,1,0)), wH(i + vec3(1,1,0)), f.x), f.y),
+             mix(mix(wH(i + vec3(0,0,1)), wH(i + vec3(1,0,1)), f.x),
+                 mix(wH(i + vec3(0,1,1)), wH(i + vec3(1,1,1)), f.x), f.y), f.z);
+}
+float wFbm(vec3 p){
+  float s = 0.0, a = 0.5;
+  for (int i = 0; i < 4; i++) { s += a * wN(p); p *= 2.03; a *= 0.5; }
+  return s;
+}
+/* Triplanar blend weighted by the face normal, so the three projections never meet
+   in a seam on a surface that is not axis aligned. */
+float wTri(vec3 p, vec3 n, float sc){
+  vec3 w = pow(abs(n), vec3(4.0));
+  w /= max(w.x + w.y + w.z, 1e-4);
+  return wN(p * sc) * w.x + wN(p.yzx * sc) * w.y + wN(p.zxy * sc) * w.z;
+}`)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+  {
+    vec3 sp = vShip;
+    vec3 fn = normalize(cross(dFdx(sp), dFdy(sp)));
+
+    /* panel-to-panel tone break-up: stops a large surface reading as one flat sheet */
+    float tone = wFbm(sp * 1.35 + uWSeed);
+    diffuseColor.rgb *= 1.0 + (tone - 0.5) * uWTone * 2.0;
+
+    /* fine grain, which the studio lights pick up once they rake across a panel */
+    float grain = wFbm(sp * 26.0 + uWSeed * 1.7);
+    diffuseColor.rgb *= 1.0 - grain * 0.055 * uWGrain;
+
+    /* grime settles on downward facing surfaces */
+    float down = clamp(-fn.y, 0.0, 1.0);
+    float dirt = smoothstep(0.34, 0.90, wFbm(sp * 3.1 + uWSeed * 0.5)) * (0.30 + 0.70 * down);
+    diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.56, 0.54, 0.51), dirt * 0.82);
+
+    /* oil and exhaust residue runs aft, so the noise is stretched along Z */
+    float sN = wN(vec3(sp.x * 7.0, sp.y * 7.0, sp.z * 0.85) + uWSeed);
+    sN = mix(sN, wN(vec3(sp.x * 15.0, sp.y * 15.0, sp.z * 1.7) + uWSeed), 0.45);
+    float streak = smoothstep(0.58, 0.98, sN) * uWStreak;
+    streak *= smoothstep(-0.15, 0.55, -fn.y);
+    diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.055, 0.050, 0.045), streak * 0.74);
+
+    /* Broad oil staining. The streak term above is thin and runs; this is the slow
+       blotchy accumulation that collects aft of the machinery bays and under the
+       engine block, where mist never fully burns off. */
+    float oil = wFbm(sp * 1.75 + uWSeed * 2.31);
+    oil = smoothstep(0.42, 0.80, oil);
+    float aft = smoothstep(-0.80, 1.85, sp.z);
+    float stain = clamp(oil * (0.30 + 0.70 * aft), 0.0, 1.0) * 0.88;
+    diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.062, 0.055, 0.048), stain);
+
+    /* Damp grime holds in the recesses: darker where the surface faces down. */
+    float hold = smoothstep(0.30, 0.92, -fn.y) * smoothstep(0.35, 0.80, wFbm(sp * 4.4 + uWSeed));
+    diffuseColor.rgb *= 1.0 - hold * 0.26;
+
+    /* heat bloom aft of the nozzles, strongest around the nozzle axis */
+    if (uWScorch > 0.0) {
+      float zq = smoothstep(0.55, 2.34, sp.z);
+      float rad = abs(abs(sp.x) - 0.55);
+      float heat = zq * exp(-rad * rad * 5.0);
+      vec3 burn = mix(vec3(0.30, 0.24, 0.20), vec3(0.15, 0.16, 0.19), wFbm(sp * 6.0));
+      diffuseColor.rgb = mix(diffuseColor.rgb, burn, clamp(heat, 0.0, 1.0) * uWScorch);
+    }
+  }`)
+      .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+  {
+    vec3 sp = vShip;
+    vec3 fn = normalize(cross(dFdx(sp), dFdy(sp)));
+    float gr = wFbm(sp * 9.0 + uWSeed * 0.9);
+    roughnessFactor = clamp(roughnessFactor + (gr - 0.5) * 0.22, 0.045, 1.0);
+    roughnessFactor = clamp(roughnessFactor + clamp(-fn.y, 0.0, 1.0) * 0.10, 0.045, 1.0);
+  }`);
+  };
+  mat.customProgramCacheKey = () =>
+    'w' + seed + '_' + o.streak + '_' + o.scorch + '_' + o.grain + '_' + o.tone;
+  return mat;
+}
+
+/* The hull and wings take light grime plus a strong aft streak. */
+weather(HullMat, 1.7, { streak: 1.00, scorch: 0.62, grain: 1.00, tone: 0.105 });
+weather(DarkMat, 4.3, { streak: 1.35, scorch: 0.30, grain: 1.30, tone: 0.075 });
+weather(MetalMat, 8.1, { streak: 0.45, scorch: 0.00, grain: 0.55, tone: 0.030 });
+weather(AccentMat, 11.9, { streak: 0.85, scorch: 0.00, grain: 0.80, tone: 0.040 });
+weather(FastMat, 17.3, { streak: 0.55, scorch: 0.00, grain: 0.70, tone: 0.020 });
+
 
 /* ------------------------------------------------------------------ ship parts ---- */
 const ship = new THREE.Group(); ship.name = 'Ship';
@@ -346,7 +569,7 @@ const HULL_TAB = [
 const wOf = curve1D(HULL_TAB.map(r => [r[0], r[1]]));
 const topOf = curve1D(HULL_TAB.map(r => [r[0], r[2]]));
 const botOf = curve1D(HULL_TAB.map(r => [r[0], r[3]]));
-const HULL_N = 40;
+const HULL_N = 88;
 function hullCtrl(z) {
   const w = wOf(z), top = topOf(z), bot = botOf(z);
   return [
@@ -383,7 +606,7 @@ function engRing(z) {
     [xi + 0.02, yb], [xo - 0.10, yb - 0.012], [xo, yb + 0.14],
     [xo - 0.01, yt - 0.10], [xo - 0.13, yt], [xi + 0.10, yt + 0.012],
     [xi - 0.01, yt - 0.12], [xi - 0.01, yb + 0.10],
-  ], 0.055, 3).map(([x, y]) => new THREE.Vector3(x, y, z));
+  ], 0.055, 5).map(([x, y]) => new THREE.Vector3(x, y, z));
 }
 
 /* --------------------------------------------------------------- wing functions ---- */
@@ -412,7 +635,7 @@ function thickNorm() {
   return (TH_NORM = 1 / m);
 }
 /** Closed section loop between chord fractions ta..tb (upper surface + TE + lower). */
-function foilLoop(x, ta, tb, K = 11) {
+function foilLoop(x, ta, tb, K = 22) {
   const le = wingLe(x), c = wingChord(x), th = wingTh(x) * thickNorm(), cam = 0.030 * c;
   const yMid = wingY(x), up = [], dn = [];
   for (let k = 0; k < K; k++) {
@@ -436,9 +659,19 @@ function wingSurf(side, x, t) {
 /* --------------------------------------------------------------- Body -------------- */
 const body = part('Body', ship, new THREE.Vector3(0, 0.05, 0));
 {
-  const keyZ = [-2.620, -2.560, -2.480, -2.380, -2.260, -2.120, -1.950, -1.760, -1.560,
+  // Hand-placed stations, then adaptively subdivided so the nose curve does not
+  // facet while the long straight mid-body stays cheap.
+  const keyZBase = [-2.620, -2.560, -2.480, -2.380, -2.260, -2.120, -1.950, -1.760, -1.560,
     -1.360, -1.150, -0.940, -0.720, -0.500, -0.280, -0.060, 0.160, 0.400, 0.640, 0.880,
     1.120, 1.360, 1.600, 1.840, 2.060, 2.300];
+  const keyZ = [];
+  for (let i = 0; i < keyZBase.length; i++) {
+    keyZ.push(keyZBase[i]);
+    if (i === keyZBase.length - 1) break;
+    const gap = keyZBase[i + 1] - keyZBase[i];
+    if (gap > 0.26) keyZ.push(keyZBase[i] + gap * 0.5);
+    if (gap > 0.44) keyZ.push(keyZBase[i] + gap * 0.78);
+  }
   const spec = new Spec();
   loft(spec, keyZ.map(hullRing), {
     matAt: (i, j, p0, p1) => {
@@ -627,7 +860,7 @@ function buildWing(side) {
   };
   for (const r of REGIONS) {
     const cut = r.kind !== 'fixed';
-    const steps = (r.x1 - r.x0) > 0.5 ? 5 : 2;
+    const steps = (r.x1 - r.x0) > 0.5 ? 11 : 4;
     if (cut) push(r.x0, 'full');
     for (let i = 0; i <= steps; i++) push(lerp(r.x0, r.x1, i / steps), cut ? 'hinge' : r.kind);
     if (cut) push(r.x1, 'full');
@@ -727,9 +960,9 @@ function buildControl(name, side, x0, x1) {
   const ta = hingeT(), steps = 6, rings = [];
   for (let i = 0; i <= steps; i++) {
     const x = lerp(x0, x1, i / steps);
-    rings.push(foilLoop(x, ta, 1.0, 9).map(p => new THREE.Vector3(side * x, p.y, p.z)));
+    rings.push(foilLoop(x, ta, 1.0, 16).map(p => new THREE.Vector3(side * x, p.y, p.z)));
   }
-  const N = rings[0].length, K = 9;
+  const N = rings[0].length, K = 16;
   const spec = new Spec();
   loft(spec, rings, {
     matAt: (i, j, p0, p1) => {
@@ -822,6 +1055,42 @@ function buildEngine(side) {
     (u) => new THREE.Vector3(0, engT(lerp(-0.40, 0.26, u)) - 0.4, lerp(-0.40, 0.26, u)));
   addMesh(g, slot, nm + '_DorsalSlot', { solid: false, geom: { crease: 60 } });
 
+  // Anti-surge splitter vanes. A real intake divides the flow with thin fins so the
+  // boundary layer off the fuselage never reaches the face; they also break up what
+  // would otherwise read as a flat black mouth when seen from above.
+  {
+    const vanes = new Spec();
+    const VM = { cap: MAT.HULL, side: MAT.HULL };
+    const zA = -0.40, zB = 0.26, drop = 0.028;
+    for (const vf of [0.32, 0.52, 0.72]) {
+      const rows = [];
+      for (let i = 0; i <= 10; i++) {
+        const u = i / 10;
+        const z = lerp(zA, zB, u);
+        const x = lerp(0.45, engXo(z) - 0.17, vf) * side;
+        const yBase = engT(z) + 0.012 - drop;
+        // Tall enough to stand clear of the skin: the mouth is a decal on a solid
+        // block, so a vane that stops at the surface is simply hidden inside it.
+        const h = 0.052 * (1 - u * 0.28);   // tapers aft, as a real vane does
+        const t = 0.0045;
+        rows.push([
+          vanes.v(x - t, yBase, z), vanes.v(x + t, yBase, z),
+          vanes.v(x + t, yBase + h, z), vanes.v(x - t, yBase + h, z),
+        ]);
+      }
+      for (let i = 0; i < rows.length - 1; i++) {
+        for (let k = 0; k < 4; k++) {
+          const k2 = (k + 1) % 4;
+          vanes.quad(rows[i][k], rows[i][k2], rows[i + 1][k2], rows[i + 1][k], VM.side);
+        }
+      }
+      for (const r of [rows[0], rows[rows.length - 1]]) {
+        vanes.quad(r[0], r[1], r[2], r[3], VM.cap);
+      }
+    }
+    addMesh(g, vanes, nm + '_IntakeVanes', { geom: { crease: 42 } });
+  }
+
   // cooling gills on the aft flank
   const vt = new Spec();
   const gill = [[-0.03, 0.0], [0.03, 0.0], [0.03, 0.14], [-0.03, 0.14]];
@@ -890,13 +1159,13 @@ function buildExhaust(side) {
 
   // dark throat inside the nozzle
   const th = new Spec();
-  loft(th, [mkRing(14, 0.155, 0.112, zExit - 0.01), mkRing(14, 0.098, 0.070, zExit - 0.48)],
+  loft(th, [mkRing(30, 0.155, 0.112, zExit - 0.01), mkRing(30, 0.098, 0.070, zExit - 0.48)],
     { mat: MAT.DARK, capStart: { mat: MAT.DARK }, capEnd: { mat: MAT.DARK } });
   addMesh(g, th, nm + '_Throat', { geom: { crease: 40 } });
 
   // hot core
   const core = new Spec();
-  loft(core, [mkRing(14, 0.112, 0.080, zExit - 0.045), mkRing(14, 0.070, 0.050, zExit + 0.09), mkRing(14, 0.016, 0.011, zExit + 0.28)],
+  loft(core, [mkRing(30, 0.112, 0.080, zExit - 0.045), mkRing(30, 0.070, 0.050, zExit + 0.09), mkRing(30, 0.016, 0.011, zExit + 0.28)],
     { matAt: () => MAT.GLOW, alpha: [1, 0.85, 0.0], capStart: { mat: MAT.GLOW }, capEnd: null });
   addMesh(g, core, nm + '_Core', { solid: false, geom: { crease: 40, vertexColors: true }, order: 3 });
 
@@ -909,10 +1178,10 @@ function buildExhaust(side) {
     const rows = [];
     for (const [z, r, a] of [[z0, r0, a0], [z1, r1, a1]]) {
       const row = [];
-      for (const [x, y] of ringPts(12, r, r * 0.72)) row.push(pl.v((cx + x) * side, cy + y, zExit + z, a));
+      for (const [x, y] of ringPts(24, r, r * 0.72)) row.push(pl.v((cx + x) * side, cy + y, zExit + z, a));
       rows.push(row);
     }
-    for (let j = 0; j < 12; j++) pl.quad(rows[0][j], rows[0][(j + 1) % 12], rows[1][(j + 1) % 12], rows[1][j], MAT.GLOW);
+    for (let j = 0; j < 24; j++) pl.quad(rows[0][j], rows[0][(j + 1) % 24], rows[1][(j + 1) % 24], rows[1][j], MAT.GLOW);
   }
   addMesh(g, pl, nm + '_Plume', { solid: false, geom: { crease: 60, vertexColors: true }, order: 4 });
 
@@ -923,10 +1192,10 @@ function buildExhaust(side) {
     const rows = [];
     for (const z of [z0, z0 + 0.05]) {
       const row = [];
-      for (const [x, y] of ringPts(10, r, r * 0.72)) row.push(sd.v((cx + x) * side, cy + y, z, a));
+      for (const [x, y] of ringPts(18, r, r * 0.72)) row.push(sd.v((cx + x) * side, cy + y, z, a));
       rows.push(row);
     }
-    for (let j = 0; j < 10; j++) sd.quad(rows[0][j], rows[0][(j + 1) % 10], rows[1][(j + 1) % 10], rows[1][j], MAT.GLOW);
+    for (let j = 0; j < 18; j++) sd.quad(rows[0][j], rows[0][(j + 1) % 18], rows[1][(j + 1) % 18], rows[1][j], MAT.GLOW);
   }
   addMesh(g, sd, nm + '_Shock', { solid: false, geom: { crease: 60, vertexColors: true }, order: 5 });
 
@@ -941,19 +1210,24 @@ const exhR = buildExhaust(1);
 const exhL = buildExhaust(-1);
 
 /* --------------------------------------------------------------- Guns -------------- */
+// [z, xInner, xOuter, yTop, yBottom]
+const GUN_TAB = [
+  [-2.04, 0.150, 0.545, 0.115, -0.070], [-1.94, 0.130, 0.598, 0.150, -0.095],
+  [-1.62, 0.120, 0.612, 0.162, -0.102], [-1.28, 0.120, 0.586, 0.150, -0.098],
+  [-1.05, 0.132, 0.516, 0.118, -0.082],
+];
+const gunXo = curve1D(GUN_TAB.map(r => [r[0], r[2]]));
+const gunYt = curve1D(GUN_TAB.map(r => [r[0], r[3]]));
+const gunYb = curve1D(GUN_TAB.map(r => [r[0], r[4]]));
 function buildGun(side) {
   const nm = side > 0 ? 'Gun_R' : 'Gun_L';
   const g = part(nm, ship, new THREE.Vector3(side * 0.34, 0.02, -1.05));
-  const st = [
-    [-2.04, 0.150, 0.545, 0.115, -0.070], [-1.94, 0.130, 0.598, 0.150, -0.095],
-    [-1.62, 0.120, 0.612, 0.162, -0.102], [-1.28, 0.120, 0.586, 0.150, -0.098],
-    [-1.05, 0.132, 0.516, 0.118, -0.082],
-  ];
+  const st = GUN_TAB;
   const spec = new Spec();
   loft(spec, st.map(([z, xi, xo, yt, yb]) => roundedLoop([
     [xi, yb], [xo - 0.06, yb - 0.010], [xo, yb + 0.05], [xo - 0.02, yt - 0.03],
     [xo - 0.10, yt], [xi + 0.05, yt + 0.010], [xi - 0.01, yt - 0.05], [xi - 0.01, yb + 0.04],
-  ], 0.030, 2).map(([x, y]) => new THREE.Vector3(x * side, y, z))), {
+  ], 0.030, 4).map(([x, y]) => new THREE.Vector3(x * side, y, z))), {
     matAt: (i, j, p0, p1) => {
       const zMid = (p0.z + p1.z) * 0.5;
       if (zMid < -2.00) return MAT.MET;
@@ -970,8 +1244,8 @@ function buildGun(side) {
     const rings = [[-2.04, 0.040], [-2.20, 0.034], [-2.42, 0.031], [-2.47, 0.046], [-2.545, 0.046], [-2.585, 0.028]]
       .map(([z, r]) => {
         const ring = [];
-        for (let i = 0; i < 10; i++) {
-          const a = i / 10 * Math.PI * 2;
+        for (let i = 0; i < 20; i++) {
+          const a = i / 20 * Math.PI * 2;
           ring.push(new THREE.Vector3((bx + Math.cos(a) * r) * side, Math.sin(a) * r - 0.004, z));
         }
         return ring;
@@ -1005,6 +1279,843 @@ function buildGun(side) {
 }
 const gunR = buildGun(1);
 const gunL = buildGun(-1);
+
+
+/* ============================== SURFACE GREEBLES ==============================
+   Detail is generated on the ship's own parametric surfaces and attached to the part
+   that owns it, so it moves with that part. A patch is normalised (u,v) bounds; world
+   sizes are measured off the surface, so one generator scales from the nose radius out
+   to the wing tip. Both bounds must have extent: surfNormal uses central differences.
+
+   Hull section parameter s runs around the loop: 0 = spine, 0.25 = starboard flank,
+   0.5 = belly, 0.75 = port flank.                                                 */
+
+const hullAxis = z => new THREE.Vector3(0, (topOf(z) + botOf(z)) * 0.5, z);
+
+function hullPatch(z0, z1, s0, s1) {
+  const f = (u, v) => hullPoint(lerp(z0, z1, u), lerp(s0, s1, v));
+  f.ref = u => hullAxis(lerp(z0, z1, u));
+  return f;
+}
+function wingBot(side, x, t) {
+  const le = wingLe(x), c = wingChord(x), th = wingTh(x) * thickNorm();
+  const mid = wingY(x) + 0.030 * c * Math.sin(Math.PI * Math.pow(t, 0.85)) * (1 - 0.25 * t);
+  return new THREE.Vector3(side * x, mid - 0.5 * th * thickShape(t), le + c * t);
+}
+function wingPatch(side, x0, x1, t0, t1, upper) {
+  const f = (u, v) => {
+    const x = lerp(x0, x1, u), t = lerp(t0, t1, v);
+    return upper ? wingSurf(side, x, t) : wingBot(side, x, t);
+  };
+  f.ref = u => {
+    const x = lerp(x0, x1, u);
+    return new THREE.Vector3(side * x, wingY(x), wingLe(x) + wingChord(x) * 0.5);
+  };
+  return f;
+}
+function engTopPatch(side, z0, z1, x0, x1) {
+  const f = (u, v) => {
+    const z = lerp(z0, z1, u);
+    return new THREE.Vector3(lerp(x0, engXo(z) - 0.09, v) * side, engT(z) + 0.004, z);
+  };
+  f.ref = u => new THREE.Vector3(0, engB(lerp(z0, z1, u)), lerp(z0, z1, u));
+  return f;
+}
+function engOutPatch(side, z0, z1, y0, y1) {
+  const f = (u, v) => {
+    const z = lerp(z0, z1, u);
+    return new THREE.Vector3((engXo(z) - 0.006) * side, lerp(y0, y1, v), z);
+  };
+  f.ref = u => new THREE.Vector3(0, 0, lerp(z0, z1, u));
+  return f;
+}
+function gunPatch(side, z0, z1, y0, y1) {
+  const f = (u, v) => {
+    const z = lerp(z0, z1, u);
+    return new THREE.Vector3((gunXo(z) - 0.006) * side, lerp(y0, y1, v), z);
+  };
+  f.ref = u => new THREE.Vector3(0, 0, lerp(z0, z1, u));
+  return f;
+}
+
+const spanU = (s, u0, u1, v) => s(u0, v).distanceTo(s(u1, v));
+const spanV = (s, v0, v1, u) => s(u, v0).distanceTo(s(u, v1));
+
+function gFrame(surf, u, v, o) {
+  const p = surf(u, v);
+  const n = surfNormal(surf, u, v, surf.ref ? surf.ref(u) : null);
+  return frameAt(p, n, o && o.tan ? o.tan(u, v) : new THREE.Vector3(0, 0, 1));
+}
+
+/** Conformal patch hugging a surface: panel seams and recessed plates. */
+function gPatch(spec, surf, u0, u1, v0, v1, nu, nv, off, mat) {
+  decal(spec, surf, u0, u1, v0, v1, nu, nv, off, mat, surf.ref || null);
+}
+
+/** Rivets marching along u at a fixed v. */
+function gRivets(spec, surf, u0, u1, v, count, o) {
+  o = o || {};
+  const mats = o.mats || RV;
+  for (let i = 0; i < count; i++) {
+    const u = count === 1 ? (u0 + u1) * 0.5 : lerp(u0, u1, i / (count - 1));
+    rivetOn(spec, gFrame(surf, u, v, o), o.rad || 0.0088, o.h || 0.0048, mats, o.sides || 6);
+  }
+}
+/** Rivets marching along v at a fixed u. */
+function gRivetsV(spec, surf, v0, v1, u, count, o) {
+  o = o || {};
+  const mats = o.mats || RV;
+  for (let i = 0; i < count; i++) {
+    const v = count === 1 ? (v0 + v1) * 0.5 : lerp(v0, v1, i / (count - 1));
+    rivetOn(spec, gFrame(surf, u, v, o), o.rad || 0.0088, o.h || 0.0048, mats, o.sides || 6);
+  }
+}
+
+/** Access hatch: dark seam, raised cover, rivets round the perimeter. */
+function gHatch(spec, surf, u0, u1, v0, v1, o) {
+  o = o || {};
+  const uc = (u0 + u1) * 0.5, vc = (v0 + v1) * 0.5;
+  const hu = spanU(surf, u0, u1, vc) * 0.5, hv = spanV(surf, v0, v1, uc) * 0.5;
+  gPatch(spec, surf, u0, u1, v0, v1, 2, 2, 0.0016, MAT.DARK);
+  const fr = gFrame(surf, uc, vc, o);
+  plateOn(spec, fr, hu * 0.93, hv * 0.93, o.thick || 0.013,
+    { cap: o.cap || MAT.HULL, side: MAT.DARK });
+  if (o.rivets === false) return;
+  const n = Math.max(2, Math.round(hu / 0.085));
+  for (let i = 0; i < n; i++) {
+    const t = n === 1 ? 0.5 : i / (n - 1);
+    for (const s of [-1, 1]) {
+      rivetOn(spec, gFrame(surf, lerp(u0, u1, lerp(0.14, 0.86, t)), vc + s * (v1 - v0) * 0.33, o),
+        0.0080, 0.0055, RV);
+    }
+  }
+}
+
+/** Louvred vent: recessed dark mouth under a stack of tilted slats, with side rails. */
+function gVent(spec, surf, u0, u1, v0, v1, o) {
+  o = o || {};
+  const n = o.slats || 5, uc = (u0 + u1) * 0.5, vc = (v0 + v1) * 0.5;
+  gPatch(spec, surf, u0, u1, v0, v1, 2, 2, 0.0015, MAT.DARK);
+  const halfW = spanU(surf, u0, u1, vc) * 0.5, rowH = spanV(surf, v0, v1, uc) / n;
+  for (let i = 0; i < n; i++) {
+    const v = lerp(v0, v1, (i + 0.5) / n);
+    const fr = gFrame(surf, uc, v, o);
+    const nf = fr.n.clone().applyAxisAngle(fr.t, o.tilt === undefined ? 0.62 : o.tilt);
+    boxOn(spec, { p: fr.p.clone().addScaledVector(fr.n, -0.0025), n: nf, t: fr.t, b: fr.b },
+      halfW * 0.94, 0.0032, rowH * 0.40, { cap: o.cap || MAT.HULL, side: MAT.DARK });
+  }
+  for (const s of [-1, 1]) {
+    const fr = gFrame(surf, lerp(u0, u1, s > 0 ? 0.96 : 0.04), vc, o);
+    boxOn(spec, { p: fr.p.clone().addScaledVector(fr.n, 0.001), n: fr.n, t: fr.t, b: fr.b },
+      spanU(surf, u0, u1, vc) * 0.04, 0.004, spanV(surf, v0, v1, uc) * 0.5,
+      { cap: MAT.HULL, side: MAT.DARK });
+  }
+}
+
+/** Tapered spike: static dischargers, pitot boom, angle-of-attack vane. */
+function gSpike(spec, surf, u, v, dir, len, rad, o) {
+  o = o || {};
+  const p = surf(u, v);
+  const n = surfNormal(surf, u, v, surf.ref ? surf.ref(u) : null);
+  const d = dir.clone().normalize();
+  const fr = frameAt(p.clone().addScaledVector(n, -len * 0.12), d, n);
+  const mats = o.mats || { cap: MAT.MET, side: MAT.DARK };
+  const segs = o.segs || 3;
+  let prev = null;
+  for (let i = 0; i <= segs; i++) {
+    const t = i / segs, r = rad * (1 - t * 0.80);
+    const c = p.clone().addScaledVector(d, len * t).addScaledVector(n, -len * 0.12);
+    const ring = [];
+    for (let k = 0; k < 6; k++) {
+      const a = k / 6 * Math.PI * 2;
+      _ga.copy(fr.t).multiplyScalar(Math.cos(a) * r).addScaledVector(fr.b, Math.sin(a) * r);
+      ring.push(spec.v(c.x + _ga.x, c.y + _ga.y, c.z + _ga.z));
+    }
+    if (prev) {
+      for (let k = 0; k < 6; k++) {
+        const k2 = (k + 1) % 6;
+        spec.quad(prev[k], prev[k2], ring[k2], ring[k], mats.side);
+      }
+    } else {
+      const c0 = spec.v(c.x, c.y, c.z);
+      for (let k = 0; k < 6; k++) spec.tri(c0, ring[k], ring[(k + 1) % 6], mats.cap);
+    }
+    prev = ring;
+  }
+  const tip = p.clone().addScaledVector(d, len).addScaledVector(n, -len * 0.12);
+  const kt = spec.v(tip.x, tip.y, tip.z);
+  for (let k = 0; k < 6; k++) spec.tri(kt, prev[k], prev[(k + 1) % 6], mats.cap);
+}
+
+/** canoe fairing: teardrop pod for flap tracks and dorsal conduit runs. */
+function gFairing(spec, surf, u, v, len, rad, o) {
+  o = o || {};
+  const p = surf(u, v);
+  const n = surfNormal(surf, u, v, surf.ref ? surf.ref(u) : null);
+  const d = (o.dir || new THREE.Vector3(0, 0, 1)).clone().normalize();
+  const fr = frameAt(p, d, n);
+  const mats = o.mats || { cap: MAT.HULL, side: MAT.HULL };
+  const prof = [[-0.5, 0.12], [-0.34, 0.70], [-0.10, 1.0], [0.16, 0.94], [0.38, 0.60], [0.5, 0.14]];
+  // rings holds vertex indices; the cap centres are tracked separately
+  const centres = [], rings = [];
+  for (const [t, r] of prof) {
+    const c = p.clone().addScaledVector(d, len * t).addScaledVector(n, -(o.sink || rad * 0.55));
+    centres.push(c);
+    const ring = [];
+    for (let k = 0; k < 8; k++) {
+      const a = k / 8 * Math.PI * 2;
+      _ga.copy(fr.t).multiplyScalar(Math.cos(a) * rad * r)
+        .addScaledVector(fr.b, Math.sin(a) * rad * 0.62 * r);
+      ring.push(spec.v(c.x + _ga.x, c.y + _ga.y, c.z + _ga.z));
+    }
+    rings.push(ring);
+  }
+  for (let i = 0; i < rings.length - 1; i++) for (let k = 0; k < 8; k++) {
+    const k2 = (k + 1) % 8;
+    spec.quad(rings[i][k], rings[i][k2], rings[i + 1][k2], rings[i + 1][k], mats.side);
+  }
+  const cA = centres[0], cB = centres[centres.length - 1];
+  const capA = spec.v(cA.x, cA.y, cA.z), capB = spec.v(cB.x, cB.y, cB.z);
+  const last = rings[rings.length - 1];
+  for (let k = 0; k < 8; k++) {
+    const k2 = (k + 1) % 8;
+    spec.tri(capA, rings[0][k2], rings[0][k], mats.cap);
+    spec.tri(capB, last[k], last[k2], mats.cap);
+  }
+}
+
+/* ------------------------------------------------------------------ placements --- */
+const RV = { cap: MAT.FAST, side: MAT.FAST };
+const RV_SEAM = { cap: MAT.DARK, side: MAT.DARK };
+const RV_MET = { cap: MAT.MET, side: MAT.MET };
+
+function bodyGreebles() {
+  const solid = new Spec(), flat = new Spec();
+
+  // rivet rows down both flanks and along the belly
+  for (const s of [0.245, 0.755]) {
+    gRivets(solid, hullPatch(-1.62, 1.72, s - 0.006, s + 0.006), 0.02, 0.98, 0.5, 20, { mats: RV });
+  }
+  gRivets(solid, hullPatch(-0.90, 1.90, 0.487, 0.513), 0.02, 0.98, 0.5, 18, { mats: RV });
+  // chordwise rivet pairs framing the mid fuselage
+  for (const z of [-1.30, -0.10, 0.72, 1.52]) {
+    for (const s of [0.13, 0.87]) {
+      gRivetsV(solid, hullPatch(z - 0.012, z + 0.012, s - 0.09, s + 0.09), 0.06, 0.94, 0.5, 6, { mats: RV });
+    }
+  }
+
+  // access hatches: spine, both flanks, belly
+  gHatch(solid, hullPatch(0.42, 0.86, -0.055, 0.055), 0, 1, 0, 1, { thick: 0.014 });
+  for (const s of [0.235, 0.765]) gHatch(solid, hullPatch(-0.62, -0.16, s - 0.05, s + 0.05), 0, 1, 0, 1, { thick: 0.012 });
+  for (const s of [0.235, 0.765]) gHatch(solid, hullPatch(1.02, 1.44, s - 0.045, s + 0.045), 0, 1, 0, 1, { thick: 0.011 });
+  gHatch(solid, hullPatch(0.10, 0.72, 0.455, 0.545), 0, 1, 0, 1, { cap: MAT.DARK, thick: 0.011 });
+
+  // louvred vents
+  for (const s of [0.225, 0.775]) {
+    gVent(solid, hullPatch(-1.06, -0.74, s - 0.035, s + 0.035), 0, 1, 0, 1, { slats: 5, tilt: 0.66 });
+  }
+  for (const s of [0.20, 0.70]) {
+    gVent(solid, hullPatch(1.62, 1.92, s, s + 0.10), 0, 1, 0, 1, { slats: 4, tilt: 0.58 });
+  }
+
+  // nose: pitot boom, angle-of-attack vane, static ports
+  gSpike(solid, hullPatch(-2.32, -2.28, 0.150, 0.180), 0.5, 0.5,
+    new THREE.Vector3(0, 0, -1), 0.30, 0.016, { mats: RV_MET });
+  gSpike(solid, hullPatch(-2.18, -2.14, 0.310, 0.350), 0.5, 0.5,
+    new THREE.Vector3(-0.18, 0.30, -1).normalize(), 0.13, 0.010, { mats: RV_MET });
+  for (const s of [0.30, 0.70]) {
+    rivetOn(solid, gFrame(hullPatch(-1.86, -1.80, s - 0.012, s + 0.012), 0.5, 0.5, {}),
+      0.013, 0.006, RV_MET);
+  }
+
+  // RCS thruster shrouds, forward and aft on the upper flank
+  for (const [z, s] of [[-1.62, 0.14], [-1.62, 0.86], [1.86, 0.16], [1.86, 0.84]]) {
+    const p = hullPatch(z - 0.05, z + 0.05, s - 0.035, s + 0.035);
+    const fr = gFrame(p, 0.5, 0.5, {});
+    boxOn(solid, { p: fr.p.clone().addScaledVector(fr.n, 0.010), n: fr.n, t: fr.t, b: fr.b },
+      0.050, 0.014, 0.038, { cap: MAT.HULL, side: MAT.DARK });
+    for (const dz of [-0.026, 0.026]) {
+      rivetOn(solid, gFrame(hullPatch(z + dz - 0.012, z + dz + 0.012, s - 0.012, s + 0.012), 0.5, 0.5, {}),
+        0.011, 0.014, RV_MET);
+    }
+  }
+
+  // dorsal conduit run and spine tie-downs
+  {
+    const p = hullPatch(-1.94, 0.30, -0.022, 0.022);
+    gFairing(solid, p, 0.5, 0.5, spanU(p, 0, 1, 0.5), 0.026,
+      { sink: 0.016, mats: RV });
+  }
+  for (const z of [-1.55, -0.95, 0.10]) {
+    rivetOn(solid, gFrame(hullPatch(z - 0.02, z + 0.02, -0.03, 0.03), 0.5, 0.5, {}), 0.013, 0.008, RV);
+  }
+
+  // long panel seams and two recessed equipment plates
+  gPatch(flat, hullPatch(-2.34, 2.10, 0.345, 0.355), 0, 1, 0, 1, 24, 1, 0.005, MAT.DARK);
+  gPatch(flat, hullPatch(-2.34, 2.10, 0.645, 0.655), 0, 1, 0, 1, 24, 1, 0.005, MAT.DARK);
+  for (const [z0, z1, s0, s1] of [[-1.98, -1.70, 0.40, 0.60], [0.90, 1.26, 0.40, 0.60]]) {
+    const p = hullPatch(z0, z1, s0, s1);
+    // flush floor sitting just above the skin, wrapped in a thin seam
+    gPatch(solid, p, 0.035, 0.965, 0.07, 0.93, 3, 3, 0.0065, MAT.HULL);
+    gPanelOutline(flat, p, 0, 1, 0, 1, 0.035, {});
+    gHatch(solid, p, 0.17, 0.83, 0.20, 0.80, { thick: 0.009 });
+  }
+
+  attachDetail(body, solid, 'Body_Greebles', { geom: { crease: 42 } });
+  attachDetail(body, flat, 'Body_SeamLines', { solid: false, geom: { crease: 60 } });
+}
+
+function wingGreebles(side) {
+  const nm = side > 0 ? 'Wing_R' : 'Wing_L';
+  const g = wingGroups[nm];
+  const solid = new Spec(), flat = new Spec();
+
+  for (const t of [0.20, 0.50, 0.80]) {
+    gRivets(solid, wingPatch(side, W.x0 + 0.10, W.x1 - 0.16, t - 0.006, t + 0.006, true),
+      0.02, 0.98, 0.5, 13, { mats: RV });
+  }
+  for (const t of [0.30, 0.70]) {
+    gRivets(solid, wingPatch(side, W.x0 + 0.14, W.x1 - 0.20, t - 0.006, t + 0.006, false),
+      0.02, 0.98, 0.5, 10, { mats: RV });
+  }
+  for (const x of [W.x0 + 0.20, W.x1 - 0.24]) {
+    gRivetsV(solid, wingPatch(side, x - 0.012, x + 0.012, 0.16, 0.86, true), 0.06, 0.94, 0.5, 7, { mats: RV });
+  }
+
+  for (const [x0, x1, t0, t1] of [[1.18, 1.52, 0.30, 0.44], [1.98, 2.28, 0.34, 0.46], [2.44, 2.66, 0.26, 0.40]]) {
+    gHatch(solid, wingPatch(side, x0, x1, t0, t1, true), 0, 1, 0, 1, { thick: 0.010 });
+  }
+  gHatch(solid, wingPatch(side, 1.30, 1.94, 0.34, 0.66, false), 0, 1, 0, 1, { cap: MAT.DARK, thick: 0.009 });
+
+  // flap track fairings: the strongest single read from below and from 3/4
+  for (const x of [1.42, 2.06]) {
+    const p = wingPatch(side, x - 0.01, x + 0.01, 0.60, 0.62, false);
+    gFairing(solid, p, 0.5, 0.5, spanU(p, 0, 1, 0.5) * 0.9 + 0.30, 0.062,
+      { sink: 0.030 });
+  }
+
+  // static dischargers on the trailing edge
+  for (const x of [1.24, 1.62, 2.32, 2.66]) {
+    gSpike(solid, wingPatch(side, x - 0.008, x + 0.008, 0.952, 0.978, true), 0.5, 0.5,
+      new THREE.Vector3(0, -0.16, 1).normalize(), 0.085, 0.0075,
+      { mats: RV, segs: 2 });
+  }
+
+  // boundary layer splitter at the root leading edge
+  {
+    const p = wingPatch(side, W.x0 + 0.02, W.x0 + 0.06, 0.05, 0.60, true);
+    const fr = gFrame(p, 0.5, 0.5, {});
+    boxOn(solid, { p: fr.p.clone().addScaledVector(fr.n, 0.012), n: fr.n, t: fr.t, b: fr.b },
+      0.020, 0.013, spanV(p, 0, 1, 0.5) * 0.5, { cap: MAT.HULL, side: MAT.DARK });
+  }
+
+  gPatch(flat, wingPatch(side, W.x0 + 0.08, W.x1 - 0.10, 0.652, 0.664, true), 0, 1, 0, 1, 14, 1, 0.005, MAT.DARK);
+  gPatch(flat, wingPatch(side, W.x0 + 0.08, W.x1 - 0.10, 0.112, 0.124, true), 0, 1, 0, 1, 14, 1, 0.005, MAT.DARK);
+  gPatch(flat, wingPatch(side, W.x0 + 0.30, W.x1 - 0.30, 0.075, 0.112, true), 0, 1, 0, 1, 9, 1, 0.0035, MAT.DARK);
+
+  attachDetail(g, solid, nm + '_Greebles', { geom: { crease: 42 } });
+  attachDetail(g, flat, nm + '_SeamLines', { solid: false, geom: { crease: 60 } });
+}
+
+function engineGreebles(side) {
+  const nm = side > 0 ? 'Engine_R' : 'Engine_L';
+  const g = PART[nm];
+  const solid = new Spec(), flat = new Spec();
+
+  for (const v of [0.5, 0.86]) {
+    gRivets(solid, engTopPatch(side, -0.34, 2.06, 0.40, 1), 0.04, 0.96, v, 14, { mats: RV });
+  }
+  for (const y of [-0.10, 0.02]) {
+    gRivets(solid, engOutPatch(side, -0.30, 2.16, y, y), 0.03, 0.97, 0.5, 16, { mats: RV });
+  }
+
+  for (const [z0, z1, y0, y1] of [[0.02, 0.34, -0.02, 0.14], [0.62, 0.90, 0.02, 0.15], [1.30, 1.56, -0.06, 0.08]]) {
+    gHatch(solid, engOutPatch(side, z0, z1, y0, y1), 0, 1, 0, 1, { thick: 0.011 });
+  }
+
+  // hydraulic / electrical connectors low on the flank
+  for (let i = 0; i < 4; i++) {
+    const z = 1.62 + i * 0.115;
+    rivetOn(solid, gFrame(engOutPatch(side, z - 0.01, z + 0.01, -0.185, -0.185), 0.5, 0.5, {}),
+      0.014, 0.011, RV_MET);
+  }
+
+  // boundary layer diverter at the intake lip
+  {
+    const p = engTopPatch(side, -0.60, -0.44, 0.36, 0.92);
+    const fr = gFrame(p, 0.5, 0.5, {});
+    boxOn(solid, { p: fr.p.clone().addScaledVector(fr.n, 0.010), n: fr.n, t: fr.t, b: fr.b },
+      spanU(p, 0, 1, 0.5) * 0.5, 0.010, spanV(p, 0, 1, 0.5) * 0.5,
+      { cap: MAT.HULL, side: MAT.DARK });
+  }
+  // vortex generator row along the flank
+  for (let i = 0; i < 5; i++) {
+    const z = -0.30 + i * 0.145;
+    const fr = gFrame(engOutPatch(side, z - 0.008, z + 0.008, 0.10, 0.10), 0.5, 0.5, {});
+    boxOn(solid, { p: fr.p.clone().addScaledVector(fr.n, 0.006), n: fr.n, t: fr.t, b: fr.b },
+      0.008, 0.006, 0.030, { cap: MAT.HULL, side: MAT.HULL });
+  }
+
+  gPatch(flat, engTopPatch(side, -0.40, 2.10, 0.40, 1), 0, 1, 0.50, 0.53, 16, 1, 0.005, MAT.DARK);
+  gPatch(flat, engOutPatch(side, -0.32, 2.14, -0.02, -0.02), 0, 1, 0, 1, 16, 1, 0.005, MAT.DARK);
+
+  attachDetail(g, solid, nm + '_Greebles', { geom: { crease: 42 } });
+  attachDetail(g, flat, nm + '_SeamLines', { solid: false, geom: { crease: 60 } });
+}
+
+/* Nozzle hardware, built in the exhaust part's frame so it tracks the nozzle:
+   scalloped flame-holder petals, actuator fairings and an aft heat shield. */
+function exhaustGreebles(side) {
+  const nm = side > 0 ? 'Exhaust_R' : 'Exhaust_L';
+  const g = exhausts[side > 0 ? 0 : 1];
+  const zExit = 2.34, cx = 0.55, cy = 0.05;
+  const solid = new Spec();
+  const N = 32, rx = 0.158, ry = 0.115;
+  const pt = (a, k, z) => new THREE.Vector3((cx + Math.cos(a) * rx * k) * side, cy + Math.sin(a) * ry * k, z);
+
+  for (let i = 0; i < N; i++) {
+    const a0 = i / N * Math.PI * 2, a1 = (i + 1) / N * Math.PI * 2;
+    const bulge = (i % 2 === 0) ? 1.055 : 0.982;
+    const mats = (i % 2 === 0) ? RV_MET : RV;
+    const v00 = solid.v(...pt(a0, 1.00, zExit - 0.012).toArray());
+    const v01 = solid.v(...pt(a1, 1.00, zExit - 0.012).toArray());
+    const v10 = solid.v(...pt(a0, bulge, zExit + 0.052).toArray());
+    const v11 = solid.v(...pt(a1, bulge, zExit + 0.052).toArray());
+    solid.quad(v00, v01, v11, v10, mats.side);
+    const v20 = solid.v(...pt(a0, 0.90, zExit + 0.026).toArray());
+    const v21 = solid.v(...pt(a1, 0.90, zExit + 0.026).toArray());
+    solid.quad(v10, v11, v21, v20, mats.side);
+    solid.tri(v00, v20, v01, mats.side);
+  }
+
+  for (let i = 0; i < 6; i++) {
+    const a = i / 6 * Math.PI * 2 + 0.26;
+    const c = pt(a, 1.0, zExit + 0.03);
+    const fr = frameAt(c, new THREE.Vector3(Math.cos(a) * side, Math.sin(a), 0).normalize(),
+      new THREE.Vector3(0, 0, 1));
+    boxOn(solid, { p: fr.p.clone().addScaledVector(fr.n, 0.008), n: fr.n, t: fr.t, b: fr.b },
+      0.026, 0.012, 0.017, { cap: MAT.MET, side: MAT.DARK });
+  }
+
+  for (let i = 0; i < 12; i++) {
+    const a = i / 12 * Math.PI * 2, z = 2.06;
+    const c = new THREE.Vector3((cx + Math.cos(a) * 0.176) * side, cy + Math.sin(a) * 0.132, z);
+    const fr = frameAt(c, new THREE.Vector3(Math.cos(a) * side, Math.sin(a), 0).normalize(),
+      new THREE.Vector3(0, 0, 1));
+    boxOn(solid, { p: fr.p, n: fr.n, t: fr.t, b: fr.b }, 0.020, 0.006, 0.115,
+      { cap: MAT.MET, side: MAT.DARK });
+  }
+
+  attachDetail(g, solid, nm + '_NozzleGear', { geom: { crease: 44 } });
+}
+
+function gunGreebles(side) {
+  const nm = side > 0 ? 'Gun_R' : 'Gun_L';
+  const g = PART[nm];
+  const solid = new Spec();
+
+  // rivet rows down the pod flank, following the real outboard edge
+  for (const f of [0.30, 0.72]) {
+    const y = lerp(gunYb(-1.55), gunYt(-1.55), f);
+    gRivets(solid, gunPatch(side, -1.94, -1.14, y, y), 0.03, 0.97, 0.5, 9, { mats: RV });
+  }
+  // charging motor housing on the inboard flank
+  {
+    const fr = gFrame(gunPatch(side, -1.62, -1.42, 0.02, 0.10), 0.5, 0.5, {});
+    boxOn(solid, { p: fr.p.clone().addScaledVector(fr.n, 0.010), n: fr.n, t: fr.t, b: fr.b },
+      0.055, 0.013, 0.042, { cap: MAT.HULL, side: MAT.DARK });
+  }
+  // blast tube deflector above the muzzles
+  {
+    const c = new THREE.Vector3(0.40 * side, 0.150, -2.08);
+    boxOn(solid, frameAt(c, new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1)),
+      0.052, 0.007, 0.105, { cap: MAT.MET, side: MAT.DARK });
+  }
+  attachDetail(g, solid, nm + '_Greebles', { geom: { crease: 42 } });
+}
+
+/* Control surfaces are separate moving parts, so their hinge rivets have to live in
+   their own frames or they would shear across the hinge when the surface deflects. */
+function controlGreebles(name, side, x0, x1) {
+  const g = controls[name];
+  const solid = new Spec();
+  for (const t of [hingeT() + 0.07, 0.93]) {
+    gRivets(solid, wingPatch(side, x0 + 0.05, x1 - 0.05, t - 0.006, t + 0.006, true),
+      0.03, 0.97, 0.5, 8, { mats: RV });
+  }
+  attachDetail(g, solid, name + '_Greebles', { geom: { crease: 42 } });
+}
+
+bodyGreebles();
+wingGreebles(1);
+wingGreebles(-1);
+controlGreebles('Aileron_R', 1, 1.92, 2.72);
+controlGreebles('Aileron_L', -1, 1.92, 2.72);
+controlGreebles('Flap_R', 1, 1.12, 1.82);
+controlGreebles('Flap_L', -1, 1.12, 1.82);
+engineGreebles(1);
+engineGreebles(-1);
+exhaustGreebles(1);
+exhaustGreebles(-1);
+gunGreebles(1);
+gunGreebles(-1);
+
+
+/* ------------------------- panel networks, vortex generators, hardware ---------- */
+
+/** A panel line: a thin dark seam following a surface, optionally flanked by rivets.
+    'axis' picks whether the line runs along u or along v of the patch. */
+function gSeam(spec, surf, a0, a1, fixed, axis, o) {
+  o = o || {};
+  const w = o.w === undefined ? 0.008 : o.w;
+  // Fastener spacing is a constant pitch, not a per-line count, so density stays
+  // physically consistent no matter how long the seam happens to be.
+  if (axis === 'u') {
+    gPatch(spec, surf, a0, a1, fixed - w, fixed + w, o.nu || 22, 1, 0.005, MAT.DARK);
+    if (o.rivetPitch) {
+      const n = Math.max(2, Math.round(spanU(surf, a0, a1, fixed) / o.rivetPitch) + 1);
+      for (const s of [-1, 1]) {
+        gRivets(spec, surf, a0, a1, fixed + s * w * 2.8, n, { mats: RV });
+      }
+    }
+  } else {
+    gPatch(spec, surf, fixed - w, fixed + w, a0, a1, 1, o.nv || 22, 0.005, MAT.DARK);
+    if (o.rivetPitch) {
+      const n = Math.max(2, Math.round(spanV(surf, a0, a1, fixed) / o.rivetPitch) + 1);
+      for (const s of [-1, 1]) {
+        gRivetsV(spec, surf, a0, a1, fixed + s * w * 2.8, n, { mats: RV });
+      }
+    }
+  }
+}
+
+/** A row of vortex generators: small angled tabs that trip the boundary layer. */
+function gVortexRow(spec, surf, u0, u1, v, count, o) {
+  o = o || {};
+  const mats = o.mats || { cap: MAT.HULL, side: MAT.HULL };
+  for (let i = 0; i < count; i++) {
+    const u = count === 1 ? (u0 + u1) * 0.5 : lerp(u0, u1, i / (count - 1));
+    const fr = gFrame(surf, u, v, o);
+    const nf = fr.n.clone().applyAxisAngle(fr.b, o.tilt === undefined ? 0.55 : o.tilt);
+    const p = fr.p.clone().addScaledVector(fr.n, (o.stand || 0.012) * 0.5);
+    boxOn(spec, { p: p, n: nf, t: fr.t, b: fr.b },
+      o.hx || 0.0085, o.stand || 0.012, o.hz || 0.030, mats);
+  }
+}
+
+/** Cable conduit or hydraulic line clipped to the skin along a surface curve. */
+function gConduit(spec, surf, u0, u1, v, rad, o) {
+  o = o || {};
+  const mats = o.mats || { cap: MAT.DARK, side: MAT.DARK };
+  const n = o.clips || 5;
+  const pts = [];
+  for (let i = 0; i <= 12; i++) pts.push(surf(lerp(u0, u1, i / 12), v));
+  // sweep a hexagonal section along the run
+  let prev = null;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    const a = pts[Math.max(0, i - 1)], b = pts[Math.min(pts.length - 1, i + 1)];
+    const d = b.clone().sub(a).normalize();
+    const nrm = surfNormal(surf, lerp(u0, u1, i / 12), v, surf.ref ? surf.ref(lerp(u0, u1, i / 12)) : null);
+    const fr = frameAt(p.clone().addScaledVector(nrm, rad * 0.4), d, nrm);
+    const ring = [];
+    for (let k = 0; k < 6; k++) {
+      const ang = k / 6 * Math.PI * 2;
+      _ga.copy(fr.t).multiplyScalar(Math.cos(ang) * rad)
+        .addScaledVector(fr.b, Math.sin(ang) * rad);
+      ring.push(spec.v(p.x + _ga.x, p.y + _ga.y, p.z + _ga.z));
+    }
+    if (prev) for (let k = 0; k < 6; k++) {
+      const k2 = (k + 1) % 6;
+      spec.quad(prev[k], prev[k2], ring[k2], ring[k], mats.side);
+    }
+    prev = ring;
+  }
+  // P-clips holding the run off the skin
+  for (let i = 0; i < n; i++) {
+    const u = lerp(u0, u1, (i + 0.5) / n);
+    const fr = gFrame(surf, u, v, o);
+    boxOn(spec, { p: fr.p.clone().addScaledVector(fr.n, rad * 0.35), n: fr.n, t: fr.t, b: fr.b },
+      rad * 1.5, rad * 0.5, rad * 0.9, { cap: MAT.MET, side: MAT.MET });
+  }
+}
+
+/** Hinge barrels and latch dogs, placed along one edge of a hatch patch. */
+function gHatchFurniture(spec, surf, u0, u1, v0, v1, o) {
+  o = o || {};
+  const mats = { cap: MAT.MET, side: MAT.MET };
+  // Hinge barrels along the v0 edge. Each is a short cylinder swept along the
+  // hinge axis, capped at both ends, standing slightly proud of the skin.
+  for (let i = 0; i < 3; i++) {
+    const u = lerp(u0, u1, 0.2 + i * 0.3);
+    const fr = gFrame(surf, u, v0 + (v1 - v0) * 0.06, o);
+    const axis = surf(u, v1).sub(surf(u, v0)).normalize();
+    // Build a basis perpendicular to the hinge axis so the barrel is round.
+    let e1 = new THREE.Vector3().crossVectors(axis, fr.n);
+    if (e1.lengthSq() < 1e-8) e1.crossVectors(axis, fr.b);
+    e1.normalize();
+    const e2 = new THREE.Vector3().crossVectors(axis, e1).normalize();
+    const rad = 0.0105, len = 0.030;
+    const centre = fr.p.clone().addScaledVector(fr.n, 0.004);
+    const mk = (off) => {
+      const c = centre.clone().addScaledVector(axis, off);
+      const r = [];
+      for (let k = 0; k < 8; k++) {
+        const a = k / 8 * Math.PI * 2;
+        _ga.copy(e1).multiplyScalar(Math.cos(a) * rad)
+          .addScaledVector(e2, Math.sin(a) * rad);
+        r.push(spec.v(c.x + _ga.x, c.y + _ga.y, c.z + _ga.z));
+      }
+      return r;
+    };
+    const r0 = mk(-len * 0.5), r1 = mk(len * 0.5);
+    for (let k = 0; k < 8; k++) {
+      const k2 = (k + 1) % 8;
+      spec.quad(r0[k], r0[k2], r1[k2], r1[k], mats.side);
+    }
+    // end caps: fan each ring to its centre
+    for (const [ring, sgn] of [[r0, -1], [r1, 1]]) {
+      const c = centre.clone().addScaledVector(axis, sgn * len * 0.5);
+      const kc = spec.v(c.x, c.y, c.z);
+      for (let k = 0; k < 8; k++) {
+        const k2 = (k + 1) % 8;
+        if (sgn > 0) spec.tri(kc, ring[k], ring[k2], mats.cap);
+        else spec.tri(kc, ring[k2], ring[k], mats.cap);
+      }
+    }
+    // hinge strap tying the barrel back to the skin
+    boxOn(spec, { p: fr.p.clone().addScaledVector(fr.n, 0.006), n: fr.n, t: fr.t, b: fr.b },
+      0.016, 0.005, len * 0.62, mats);
+  }
+  // latch dogs on the opposite edge
+  for (let i = 0; i < 2; i++) {
+    const u = lerp(u0, u1, 0.32 + i * 0.36);
+    const fr = gFrame(surf, u, v1 - (v1 - v0) * 0.07, o);
+    boxOn(spec, { p: fr.p.clone().addScaledVector(fr.n, 0.008), n: fr.n, t: fr.t, b: fr.b },
+      0.013, 0.007, 0.020, mats);
+  }
+}
+
+/** A panel seam drawn as an outline rather than a filled patch, so the panel reads
+    as flush with the skin instead of a hole punched through it. */
+function gPanelOutline(spec, surf, u0, u1, v0, v1, w, o) {
+  o = o || {};
+  const off = o.off === undefined ? 0.0045 : o.off;
+  const mat = o.mat || MAT.DARK;
+  gPatch(spec, surf, u0, u1, v0, v0 + w, 8, 1, off, mat);
+  gPatch(spec, surf, u0, u1, v1 - w, v1, 8, 1, off, mat);
+  gPatch(spec, surf, u0, u0 + w, v0, v1, 1, 8, off, mat);
+  gPatch(spec, surf, u1 - w, u1, v0, v1, 1, 8, off, mat);
+}
+
+/** Blade antenna: a thin canted plate standing off the skin. */
+function gBladeAntenna(spec, surf, u, v, o) {
+  o = o || {};
+  const fr = gFrame(surf, u, v, o);
+  const h = o.h || 0.085, chord = o.chord || 0.13;
+  const mats = o.mats || { cap: MAT.DARK, side: MAT.DARK };
+  const base = fr.p.clone().addScaledVector(fr.n, -0.01);
+  // a tapered plate: root wide, tip narrow, leaning back
+  const lean = o.lean === undefined ? 0.22 : o.lean;
+  const tipOff = fr.t.clone().multiplyScalar(chord * lean).addScaledVector(fr.n, h);
+  const rows = [
+    [base.clone().addScaledVector(fr.b, -chord * 0.5), base.clone().addScaledVector(fr.b, chord * 0.5)],
+    [base.clone().addScaledVector(fr.b, -chord * 0.34).add(tipOff),
+     base.clone().addScaledVector(fr.b, chord * 0.34).add(tipOff)],
+  ];
+  const th = 0.006;
+  const idx = [];
+  for (const r of rows) for (const p of r) for (const s of [-1, 1]) {
+    idx.push(spec.v(p.x + fr.n.x * th * s, p.y + fr.n.y * th * s, p.z + fr.n.z * th * s));
+  }
+  // idx layout: [row][edge][side] -> row*4 + edge*2 + side
+  const P = (r, e, s) => idx[r * 4 + e * 2 + s];
+  for (const e of [0, 1]) {
+    spec.quad(P(0, e, 0), P(1, e, 0), P(1, e, 1), P(0, e, 1), mats.side);
+  }
+  for (const r of [0, 1]) {
+    spec.quad(P(r, 0, 0), P(r, 0, 1), P(r, 1, 1), P(r, 1, 0), mats.side);
+  }
+  spec.quad(P(0, 0, 0), P(0, 1, 0), P(1, 1, 0), P(1, 0, 0), mats.cap);
+  spec.quad(P(0, 0, 1), P(1, 0, 1), P(1, 1, 1), P(0, 1, 1), mats.cap);
+  // base fairing
+  boxOn(spec, { p: fr.p.clone().addScaledVector(fr.n, 0.006), n: fr.n, t: fr.t, b: fr.b },
+    chord * 0.55, 0.008, 0.026, { cap: MAT.HULL, side: MAT.DARK });
+}
+
+/** Sensor blister: a shallow dome standing off the skin. */
+function gBlister(spec, surf, u, v, rad, o) {
+  o = o || {};
+  const fr = gFrame(surf, u, v, o);
+  const mats = o.mats || { cap: MAT.HULL, side: MAT.HULL };
+  const rings = [];
+  const prof = [[0.0, 1.0], [0.35, 0.94], [0.68, 0.76], [0.9, 0.46], [1.0, 0.12]];
+  for (const [t, r] of prof) {
+    const c = fr.p.clone().addScaledVector(fr.n, rad * 0.62 * t);
+    const ring = [];
+    for (let k = 0; k < 12; k++) {
+      const a = k / 12 * Math.PI * 2;
+      _ga.copy(fr.t).multiplyScalar(Math.cos(a) * rad * r)
+        .addScaledVector(fr.b, Math.sin(a) * rad * r);
+      ring.push(spec.v(c.x + _ga.x, c.y + _ga.y, c.z + _ga.z));
+    }
+    rings.push(ring);
+  }
+  for (let i = 0; i < rings.length - 1; i++) for (let k = 0; k < 12; k++) {
+    const k2 = (k + 1) % 12;
+    spec.quad(rings[i][k], rings[i][k2], rings[i + 1][k2], rings[i + 1][k], mats.side);
+  }
+  const cTop = fr.p.clone().addScaledVector(fr.n, rad * 0.62);
+  const kt = spec.v(cTop.x, cTop.y, cTop.z);
+  const top = rings[rings.length - 1];
+  for (let k = 0; k < 12; k++) spec.tri(kt, top[k], top[(k + 1) % 12], mats.cap);
+}
+
+/* ------------------------------------------------- expanded placement programs --- */
+function bodyPanelNetwork() {
+  const solid = new Spec(), flat = new Spec();
+
+  // circumferential panel breaks all the way down the fuselage, riveted both sides
+  for (const z of [-2.24, -1.86, -1.44, -1.02, -0.60, -0.18, 0.24, 0.66, 1.08, 1.50, 1.92, 2.20]) {
+    gSeam(flat, hullPatch(z - 0.008, z + 0.008, 0.03, 0.97), 0.06, 0.94, 0.5, 'v',
+      { w: 0.007, rivetPitch: 0.26 });
+  }
+  // longitudinal stringers
+  for (const s of [0.115, 0.375, 0.625, 0.885]) {
+    gSeam(flat, hullPatch(-2.30, 2.14, s - 0.005, s + 0.005), 0.02, 0.98, 0.5, 'u',
+      { nu: 30, w: 0.006, rivetPitch: 0.26 });
+  }
+  attachDetail(body, solid, 'Body_PanelRivets', { geom: { crease: 42 } });
+  attachDetail(body, flat, 'Body_PanelNetwork', { solid: false, geom: { crease: 60 } });
+}
+
+function wingPanelNetwork(side) {
+  const nm = side > 0 ? 'Wing_R' : 'Wing_L';
+  const g = wingGroups[nm];
+  const solid = new Spec(), flat = new Spec();
+
+  // spanwise panel breaks with rivets, on the upper skin
+  for (const x of [1.10, 1.62, 2.00, 2.42, 2.74]) {
+    gSeam(flat, wingPatch(side, x - 0.008, x + 0.008, 0.06, 0.94, true), 0.08, 0.92, 0.5, 'v',
+      { w: 0.007, nv: 9, rivetPitch: 0.26 });
+  }
+  // chordwise breaks
+  for (const t of [0.155, 0.30, 0.545, 0.72, 0.90]) {
+    gSeam(flat, wingPatch(side, W.x0 + 0.08, W.x1 - 0.12, t - 0.005, t + 0.005, true),
+      0.02, 0.98, 0.5, 'u', { nu: 18, w: 0.006, rivetPitch: 0.26 });
+  }
+  // underside breaks
+  for (const t of [0.24, 0.52, 0.80]) {
+    gSeam(flat, wingPatch(side, W.x0 + 0.12, W.x1 - 0.16, t - 0.005, t + 0.005, false),
+      0.02, 0.98, 0.5, 'u', { nu: 14, w: 0.006, rivetPitch: 0.26 });
+  }
+
+  // vortex generator rows ahead of the spar and ahead of the control surfaces
+  for (const [t, n] of [[0.135, 9], [0.245, 8], [0.475, 7]]) {
+    gVortexRow(solid, wingPatch(side, W.x0 + 0.22, W.x1 - 0.30, t - 0.004, t + 0.004, true),
+      0.02, 0.98, 0.5, n, { hx: 0.008, stand: 0.013, hz: 0.028, tilt: 0.55 });
+  }
+  // a second, smaller row inboard where the section is thickest
+  gVortexRow(solid, wingPatch(side, W.x0 + 0.10, 1.70, 0.345, 0.353, true),
+    0.02, 0.98, 0.5, 6, { hx: 0.007, stand: 0.010, hz: 0.022, tilt: 0.5 });
+
+  // wing walkway: anti-slip strip out to thetip, as a darker riveted band
+  gSeam(flat, wingPatch(side, W.x0 + 0.34, W.x1 - 0.34, 0.088, 0.104, true),
+    0.02, 0.98, 0.5, 'u', { nu: 12, w: 0.006, rivetPitch: 0.26 });
+
+  // cable runs along the upper skin, clipped down
+  gConduit(solid, wingPatch(side, W.x0 + 0.16, W.x1 - 0.22, 0.415, 0.415, true),
+    0.02, 0.98, 0.5, 0.011, { clips: 5, mats: RV });
+  gConduit(solid, wingPatch(side, W.x0 + 0.20, W.x1 - 0.30, 0.60, 0.60, false),
+    0.02, 0.98, 0.5, 0.009, { clips: 4, mats: RV });
+
+  attachDetail(g, solid, nm + '_WingHardware', { geom: { crease: 42 } });
+  attachDetail(g, flat, nm + '_WingPanelNetwork', { solid: false, geom: { crease: 60 } });
+}
+
+function enginePanelNetwork(side) {
+  const nm = side > 0 ? 'Engine_R' : 'Engine_L';
+  const g = PART[nm];
+  const solid = new Spec(), flat = new Spec();
+
+  // circumferential breaks along the nacelle
+  for (const z of [-0.24, 0.18, 0.58, 0.98, 1.38, 1.78, 2.08]) {
+    gSeam(flat, engTopPatch(side, z - 0.008, z + 0.008, 0.36, 1), 0.08, 0.92, 0.5, 'v',
+      { w: 0.007, nv: 7, rivetPitch: 0.26 });
+  }
+  // stringers down the flank and over the top
+  for (const v of [0.30, 0.62, 0.90]) {
+    gSeam(flat, engTopPatch(side, -0.30, 2.12, 0.36, 1), 0.02, 0.98, v, 'u',
+      { nu: 20, w: 0.006, rivetPitch: 0.26 });
+  }
+  for (const y of [-0.16, -0.04, 0.08]) {
+    gSeam(flat, engOutPatch(side, -0.28, 2.16, y, y), 0.02, 0.98, 0.5, 'u',
+      { nu: 20, w: 0.006, rivetPitch: 0.26 });
+  }
+
+  // vortex generators along the flank ahead of the cooling gills
+  gVortexRow(solid, engOutPatch(side, -0.20, 1.30, 0.115, 0.115),
+    0.02, 0.98, 0.5, 8, { hx: 0.007, stand: 0.011, hz: 0.024, tilt: 0.5 });
+  // and over the top of the block
+  gVortexRow(solid, engTopPatch(side, -0.24, 1.90, 0.36, 1),
+    0.02, 0.98, 0.72, 7, { hx: 0.007, stand: 0.010, hz: 0.022, tilt: 0.5 });
+
+  // hydraulic and electrical runs clipped along the flank
+  gConduit(solid, engOutPatch(side, -0.10, 2.05, -0.135, -0.135),
+    0.02, 0.98, 0.5, 0.010, { clips: 6, mats: RV });
+  gConduit(solid, engOutPatch(side, 0.10, 1.90, 0.155, 0.155),
+    0.02, 0.98, 0.5, 0.008, { clips: 5, mats: RV });
+
+  // sensor blisters: a fairing aft of the intake and one low on the flank
+  gBlister(solid, engTopPatch(side, 1.02, 1.14, 0.36, 1), 0.5, 0.62, 0.045, {});
+  gBlister(solid, engOutPatch(side, 0.44, 0.56, -0.175, -0.175), 0.5, 0.5, 0.034, {});
+
+  attachDetail(g, solid, nm + '_EngineHardware', { geom: { crease: 42 } });
+  attachDetail(g, flat, nm + '_EnginePanelNetwork', { solid: false, geom: { crease: 60 } });
+}
+
+function bodyHardware() {
+  const solid = new Spec();
+
+  // blade antennas: forward pair, aft pair, and a tall one on the spine
+  gBladeAntenna(solid, hullPatch(-1.20, -1.14, 0.055, 0.075), 0.5, 0.5,
+    { h: 0.075, chord: 0.115, lean: 0.26 });
+  gBladeAntenna(solid, hullPatch(-1.20, -1.14, 0.925, 0.945), 0.5, 0.5,
+    { h: 0.075, chord: 0.115, lean: 0.26 });
+  gBladeAntenna(solid, hullPatch(1.24, 1.30, 0.055, 0.075), 0.5, 0.5,
+    { h: 0.062, chord: 0.10, lean: 0.30 });
+  gBladeAntenna(solid, hullPatch(0.02, 0.08, -0.03, 0.03), 0.5, 0.5,
+    { h: 0.105, chord: 0.145, lean: 0.34, mats: RV });
+
+  // sensor blisters along the spine and the belly
+  gBlister(solid, hullPatch(-1.72, -1.66, -0.028, 0.028), 0.5, 0.5, 0.040, {});
+  gBlister(solid, hullPatch(-0.86, -0.80, -0.026, 0.026), 0.5, 0.5, 0.034, {});
+  gBlister(solid, hullPatch(1.30, 1.36, 0.030, 0.070), 0.5, 0.5, 0.032, {});
+  for (const s of [0.30, 0.70]) {
+    gBlister(solid, hullPatch(-0.34, -0.28, s - 0.02, s + 0.02), 0.5, 0.5, 0.030, {});
+  }
+
+  // dorsal and ventral cable runs
+  gConduit(solid, hullPatch(-2.00, 1.60, -0.030, 0.030), 0.02, 0.98, 0.5, 0.010,
+    { clips: 7, mats: RV });
+  gConduit(solid, hullPatch(-1.40, 1.90, 0.470, 0.470), 0.02, 0.98, 0.5, 0.009,
+    { clips: 6, mats: RV });
+
+  // hinge and latch furniture on the main hatches
+  gHatchFurniture(solid, hullPatch(0.42, 0.86, -0.055, 0.055), 0, 1, 0, 1, {});
+  for (const s of [0.235, 0.765]) {
+    gHatchFurniture(solid, hullPatch(-0.62, -0.16, s - 0.05, s + 0.05), 0, 1, 0, 1, {});
+  }
+
+  attachDetail(body, solid, 'Body_Hardware', { geom: { crease: 42 } });
+}
+
+bodyPanelNetwork();
+wingPanelNetwork(1);
+wingPanelNetwork(-1);
+enginePanelNetwork(1);
+enginePanelNetwork(-1);
+bodyHardware();
 
 /* =============================================================== SCENE / STUDIO === */
 const canvas = document.getElementById('view');
@@ -1056,32 +2167,89 @@ const VIEWS = {
   exhaust: { dir: new THREE.Vector3(0.42, 0.27, 0.87).normalize(), up: new THREE.Vector3(0, 1, 0), glow: true, pad: 0.84 },
 };
 let currentView = 'gamecam';
-function setView(name) {
-  currentView = name;
-  const v = VIEWS[name];
-  camera.up.copy(v.up);
+
+/* ------------------------------------------------------------- orbit controls ----
+   A view button establishes a canonical framing: a target, a base direction, and
+   the distance at which the hull just fits the frame. Dragging and scrolling offset
+   from that framing rather than replacing it, so a view button always returns to a
+   known composition while an orbit starts from wherever the camera actually is.
+   The fit below solves for the canonical distance at zoom 1, so someone who has
+   scrolled in still gets a correct re-fit after a resize.                        */
+const ORBIT = {
+  rotSpeed: 0.0055,      // radians per pixel of drag
+  zoomStep: 0.0013,      // exponential wheel factor, so zoom feels linear
+  minZoom: 0.30,
+  maxZoom: 4.5,
+  minPhi: 0.06,          // stay off the poles, where theta is undefined
+  maxPhi: Math.PI - 0.06,
+};
+const orbit = {
+  target: new THREE.Vector3(),
+  baseDir: new THREE.Vector3(0, 1, 0),
+  fitted: 12,
+  az: 0, el: 0, zoom: 1,
+  dragging: false,
+};
+
+const _sph = new THREE.Spherical();
+const _dir = new THREE.Vector3();
+
+/** Current view direction: the base direction turned by the user's orbit offsets.
+    Same spherical convention as the classic orbit control — theta about world Y,
+    phi measured from +Y. */
+function orbitDir(out) {
+  _sph.setFromVector3(orbit.baseDir);
+  _sph.theta += orbit.az;
+  // Keep off the exact poles, where theta is undefined — but never fight the base
+  // direction itself. The top-down view sits essentially on the +Y pole, so a fixed
+  // floor would tilt it away from straight down.
+  const lo = Math.min(ORBIT.minPhi, _sph.phi);
+  const hi = Math.max(ORBIT.maxPhi, _sph.phi);
+  _sph.phi = Math.min(hi, Math.max(lo, _sph.phi - orbit.el));
+  return out.setFromSpherical(_sph);
+}
+function placeCamera(dir, dist) {
+  camera.position.copy(orbit.target).addScaledVector(dir, dist);
+  camera.lookAt(orbit.target);
+}
+/** Keep the accumulated elevation inside the range the pole clamp can actually
+    reach. Without this, dragging into a dead direction keeps banking up an offset
+    that has to unwind before the camera responds, which feels sticky. */
+function clampOrbit() {
+  _sph.setFromVector3(orbit.baseDir);
+  const lo = Math.min(ORBIT.minPhi, _sph.phi);
+  const hi = Math.max(ORBIT.maxPhi, _sph.phi);
+  orbit.el = Math.min(_sph.phi - lo, Math.max(_sph.phi - hi, orbit.el));
+}
+function applyOrbit() {
+  orbit.zoom = Math.min(ORBIT.maxZoom, Math.max(ORBIT.minZoom, orbit.zoom));
+  placeCamera(orbitDir(_dir), orbit.fitted * orbit.zoom);
+}
+
+/** Iterate the distance until the hull fills the frame along the current orbit. */
+function fitDistance(margin) {
   const box = new THREE.Box3();
   ship.updateMatrixWorld(true);
+  const glow = !!VIEWS[currentView].glow;
   ship.traverse(o => {
     if (!o.isMesh) return;
     let p = o, skip = false;
     while (p) { if (p.name === 'Exhaust_L' || p.name === 'Exhaust_R') { skip = true; break; } p = p.parent; }
-    if (skip && !v.glow) return;
+    if (skip && !glow) return;
     if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
     const bb = o.geometry.boundingBox.clone().applyMatrix4(o.matrixWorld);
     if (!isFinite(bb.min.x) || !isFinite(bb.max.x)) return;
     box.union(bb);
   });
-  const center = box.getCenter(new THREE.Vector3());
-  const target = center.clone();
-  const dir = v.dir.clone();
-  let dist = 12;
-  camera.position.copy(target).addScaledVector(dir, dist);
-  camera.lookAt(target);
+  orbit.target.copy(box.getCenter(new THREE.Vector3()));
+
   const corners = [];
   for (const cx of [box.min.x, box.max.x]) for (const cy of [box.min.y, box.max.y]) for (const cz of [box.min.z, box.max.z]) corners.push(new THREE.Vector3(cx, cy, cz));
   const proj = new THREE.Matrix4();
-  const margin = v.pad || 0.90;
+  // Always solve from the same starting distance. Seeding from the previous view's
+  // result converges to a slightly different iterate, which drifts the framing.
+  let dist = 12;
+  placeCamera(orbitDir(_dir), dist);
   for (let it = 0; it < 40; it++) {
     camera.updateMatrixWorld(true);
     camera.updateProjectionMatrix();
@@ -1094,10 +2262,21 @@ function setView(name) {
     if (worst <= 1e-6) break;
     const k = worst / margin;
     dist *= k;
-    camera.position.copy(target).addScaledVector(dir, dist);
-    camera.lookAt(target);
+    placeCamera(orbitDir(_dir), dist);
     if (Math.abs(k - 1) < 0.002) break;
   }
+  orbit.fitted = dist;
+}
+
+/** Frame a named view. Pass keepOrbit to re-fit without discarding the orbit. */
+function setView(name, keepOrbit) {
+  currentView = name;
+  const v = VIEWS[name];
+  camera.up.copy(v.up);
+  if (!keepOrbit) { orbit.az = 0; orbit.el = 0; orbit.zoom = 1; }
+  orbit.baseDir.copy(v.dir).normalize();
+  fitDistance(v.pad || 0.90);
+  applyOrbit();
 }
 
 /* --------------------------------------------------------- post: bloom composite -- */
@@ -1171,7 +2350,8 @@ function setSize(w, h) {
   compMat.uniforms.aspect.value = w / h;
   compMat.uniforms.res.value.set(w, h);
   makeTargets(w, h);
-  setView(currentView);
+  // Re-fit for the new aspect ratio, but keep wherever the user has orbited to.
+  setView(currentView, true);
 }
 function draw() {
   renderer.setRenderTarget(rtScene);
@@ -1266,11 +2446,85 @@ document.getElementById('animRow').addEventListener('click', e => {
   else { anim.bankT = 0; anim.bankDir = (b.dataset.anim === 'bankL') ? 1 : -1; }
   for (const x of document.querySelectorAll('#animRow button')) x.classList.toggle('on', x === b);
 });
+const camFree = document.getElementById('camFree');
+/** Leaving a named view: drop the highlight, since the camera is no longer there. */
+function markFreeCamera() {
+  for (const x of viewRow.children) x.classList.remove('on');
+  if (camFree) camFree.hidden = false;
+}
+function highlightView() {
+  const b = viewRow.querySelector('button[data-view="' + currentView + '"]');
+  for (const x of viewRow.children) x.classList.toggle('on', x === b);
+  if (camFree) camFree.hidden = true;
+}
 viewRow.addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
   setView(b.dataset.view);
-  for (const x of viewRow.children) x.classList.toggle('on', x === b);
+  highlightView();
 });
+
+/* -------------------------------------------- drag to orbit, scroll to zoom -------- */
+{
+  const pointers = new Map();     // pointerId -> last {x, y}
+  let pinchAt = 0, pinchZoom = 1;
+
+  canvas.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* capture is a nicety */ }
+    if (pointers.size === 1) {
+      orbit.dragging = true;
+      canvas.classList.add('dragging');
+    } else if (pointers.size === 2) {
+      const [a, b] = [...pointers.values()];
+      pinchAt = Math.hypot(a.x - b.x, a.y - b.y);
+      pinchZoom = orbit.zoom;
+    }
+  });
+
+  canvas.addEventListener('pointermove', e => {
+    const prev = pointers.get(e.pointerId);
+    if (!prev) return;
+    const dx = e.clientX - prev.x, dy = e.clientY - prev.y;
+    prev.x = e.clientX; prev.y = e.clientY;
+
+    if (pointers.size >= 2) {
+      // Pinch: two fingers apart zooms in, matching the wheel's direction.
+      const [a, b] = [...pointers.values()];
+      const d = Math.hypot(a.x - b.x, a.y - b.y);
+      if (pinchAt > 4 && d > 4) { orbit.zoom = pinchZoom * (pinchAt / d); applyOrbit(); markFreeCamera(); }
+      return;
+    }
+    if (!orbit.dragging) return;
+    orbit.az -= dx * ORBIT.rotSpeed;
+    orbit.el += dy * ORBIT.rotSpeed;
+    clampOrbit();
+    applyOrbit();
+    markFreeCamera();
+  });
+
+  const endPointer = e => {
+    pointers.delete(e.pointerId);
+    if (pointers.size < 2) pinchAt = 0;
+    if (pointers.size === 0) { orbit.dragging = false; canvas.classList.remove('dragging'); }
+  };
+  canvas.addEventListener('pointerup', endPointer);
+  canvas.addEventListener('pointercancel', endPointer);
+  canvas.addEventListener('lostpointercapture', endPointer);
+
+  canvas.addEventListener('wheel', e => {
+    e.preventDefault();
+    orbit.zoom *= Math.exp(e.deltaY * ORBIT.zoomStep);
+    applyOrbit();
+    markFreeCamera();
+  }, { passive: false });
+
+  // Double-click snaps back to the canonical framing for the current view.
+  canvas.addEventListener('dblclick', () => {
+    setView(currentView);
+    highlightView();
+  });
+}
 
 let tris = 0; const usedMats = new Set(); const partNames = [];
 ship.traverse(o => {
@@ -1305,6 +2559,13 @@ window.RENDER = {
   unfreeze() { frozen = false; },
   hideUI() { hud.classList.add('hidden'); },
   setSize, setView, draw,
+  orbit() {
+    return {
+      view: currentView, az: orbit.az, el: orbit.el, zoom: orbit.zoom,
+      target: orbit.target.toArray(),
+      dir: orbitDir(new THREE.Vector3()).toArray(),
+    };
+  },
   setPose(o) {
     anim.clock = o.clock || 0;
     anim.bankT = (o.bank === undefined) ? -1 : o.bank;
