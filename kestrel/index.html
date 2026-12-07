@@ -1,0 +1,707 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="data:,">
+<title>KESTREL-VII — showcase</title>
+<style>
+  :root{
+    --bg:#0a0c10; --panel:#0d1117; --panel2:#111823; --raise:#161d27;
+    --edge:#232c38; --edge2:#334052;
+    --ink:#c9d4e0; --dim:#7d8b9c; --hot:#7ff0ff; --amber:#ef6f14;
+    --side-w:322px;
+  }
+  *{box-sizing:border-box}
+  [hidden]{display:none !important}
+  html,body{height:100%}
+  body{
+    margin:0;background:var(--bg);color:var(--ink);overflow:hidden;
+    font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    -webkit-font-smoothing:antialiased;
+  }
+  button{font:inherit;color:inherit}
+  a{color:var(--hot);text-decoration:none}
+  a:hover{text-decoration:underline}
+
+  /* ------------------------------------------------------------ top bar -------- */
+  .topbar{
+    height:54px;display:flex;align-items:center;gap:14px;padding:0 14px;
+    border-bottom:1px solid var(--edge);background:linear-gradient(180deg,#0e131b,#0a0c10);
+  }
+  .mark{
+    width:16px;height:16px;flex:0 0 auto;position:relative;
+    background:
+      linear-gradient(180deg,var(--amber),#b8500c);
+    clip-path:polygon(50% 0,100% 100%,50% 78%,0 100%);
+  }
+  .brand h1{
+    margin:0;font-size:13px;font-weight:600;letter-spacing:.22em;color:#eaf3ff;
+  }
+  .brand p{margin:1px 0 0;font-size:10.5px;letter-spacing:.06em;color:var(--dim)}
+  .chips{display:flex;gap:6px;margin-left:6px;flex-wrap:wrap}
+  .chip{
+    border:1px solid var(--edge);background:var(--panel);border-radius:999px;
+    padding:3px 9px;font-size:10.5px;color:var(--dim);white-space:nowrap;
+  }
+  .chip b{color:var(--ink);font-weight:600}
+  .spacer{flex:1}
+  .tools{display:flex;gap:6px;align-items:center}
+  .tbtn{
+    background:var(--raise);border:1px solid var(--edge2);border-radius:5px;
+    padding:5px 10px;cursor:pointer;font-size:11px;letter-spacing:.05em;
+  }
+  .tbtn:hover{background:#1e2735;border-color:#44536a}
+  .tbtn.on{background:#123039;border-color:var(--hot);color:#d9fbff}
+
+  /* ------------------------------------------------------------ layout --------- */
+  .layout{
+    display:grid;grid-template-columns:1fr var(--side-w);
+    height:calc(100% - 54px);transition:grid-template-columns .22s ease;
+  }
+  .layout.collapsed{grid-template-columns:1fr 0px}
+  .layout.collapsed .side{opacity:0;pointer-events:none;border-left-width:0}
+
+  .stage{position:relative;min-width:0;background:#05070a}
+  .stage iframe{display:block;width:100%;height:100%;border:0;background:#0a0c10}
+
+  .boot{
+    position:absolute;inset:0;display:grid;place-content:center;gap:10px;
+    justify-items:center;text-align:center;background:#080b0f;z-index:4;
+    transition:opacity .4s ease;
+  }
+  .boot.gone{opacity:0;pointer-events:none}
+  .boot .ring{
+    width:26px;height:26px;border-radius:50%;
+    border:2px solid #1d2733;border-top-color:var(--hot);
+    animation:spin .9s linear infinite;
+  }
+  @keyframes spin{to{transform:rotate(360deg)}}
+  .boot p{margin:0;color:var(--dim);font-size:11px;letter-spacing:.08em}
+  .boot .err{color:#ff9a9a;max-width:46ch}
+
+  /* ------------------------------------------------------------ sidebar -------- */
+  .side{
+    border-left:1px solid var(--edge);background:var(--panel);
+    overflow-y:auto;overflow-x:hidden;transition:opacity .18s ease;
+    scrollbar-width:thin;scrollbar-color:#2b3542 transparent;
+  }
+  .side::-webkit-scrollbar{width:9px}
+  .side::-webkit-scrollbar-thumb{background:#2b3542;border-radius:9px;border:3px solid var(--panel)}
+  .sect{padding:13px 14px;border-bottom:1px solid var(--edge)}
+  .sect:last-child{border-bottom:0}
+  .sect > h2{
+    margin:0 0 9px;font-size:10px;font-weight:600;letter-spacing:.2em;
+    text-transform:uppercase;color:var(--dim);
+  }
+
+  .card{
+    display:block;width:100%;text-align:left;cursor:pointer;
+    background:var(--panel2);border:1px solid var(--edge);border-radius:7px;
+    padding:0;overflow:hidden;position:relative;
+  }
+  .card:hover{border-color:var(--edge2)}
+  .card:hover .thumb img{transform:scale(1.035)}
+  .card:hover .zoom{opacity:1}
+  .card:focus-visible{outline:2px solid var(--hot);outline-offset:2px}
+  .thumb{position:relative;display:block;background:#0b0f15;overflow:hidden}
+  .thumb img{display:block;width:100%;height:100%;object-fit:cover;transition:transform .3s ease}
+  .thumb.fit img{object-fit:contain}
+  .zoom{
+    position:absolute;right:6px;top:6px;opacity:0;transition:opacity .2s;
+    background:rgba(8,12,17,.8);border:1px solid var(--edge2);border-radius:4px;
+    padding:1px 5px;font-size:10px;color:var(--hot);letter-spacing:.06em;
+  }
+  .meta{display:block;padding:7px 9px}
+  .meta .t{display:block;color:#dbe6f2;font-size:11.5px;letter-spacing:.04em}
+  .meta .s{display:block;color:var(--dim);font-size:10px;margin-top:2px;letter-spacing:.03em}
+
+  .stack{display:grid;gap:9px}
+  .rowbtns{display:flex;gap:6px;flex-wrap:wrap}
+  .note{
+    color:var(--dim);font-size:10.5px;line-height:1.55;margin:9px 0 0;
+    border-left:2px solid var(--edge2);padding-left:8px;
+  }
+  .note b{color:var(--ink);font-weight:500}
+
+  /* ------------------------------------------------------------ lightbox ------- */
+  .lb{position:fixed;inset:0;z-index:60;display:flex;flex-direction:column;background:#06080b}
+  .lb-bar{
+    display:flex;align-items:center;gap:10px;padding:9px 12px;flex:0 0 auto;
+    border-bottom:1px solid var(--edge);background:#0b0f15;
+  }
+  .lb-id{min-width:0}
+  .lb-label{display:block;color:#eaf3ff;font-size:12px;letter-spacing:.1em}
+  .lb-sub{display:block;color:var(--dim);font-size:10.5px;margin-top:1px}
+  .lb-ctl{display:flex;align-items:center;gap:5px;margin-left:auto;flex-wrap:wrap;justify-content:flex-end}
+  .ib{
+    background:var(--raise);border:1px solid var(--edge2);border-radius:5px;
+    color:var(--ink);padding:4px 9px;cursor:pointer;font-size:12px;line-height:1.35;
+  }
+  .ib:hover{background:#1e2735;border-color:#44536a}
+  .ib.wide{min-width:38px;text-align:center}
+  .ib.x{color:#ffb3b3}
+  .sep{width:1px;height:18px;background:var(--edge2);margin:0 3px}
+  .zoomval{
+    min-width:46px;text-align:center;font-size:10.5px;color:var(--dim);
+    font-variant-numeric:tabular-nums;
+  }
+  .lb-stage{
+    position:relative;flex:1;min-height:0;overflow:hidden;display:flex;
+    align-items:center;justify-content:center;touch-action:none;
+  }
+  .lb-stage img{
+    max-width:100%;max-height:100%;display:block;user-select:none;
+    -webkit-user-drag:none;will-change:transform;
+    box-shadow:0 0 0 1px #1b232e, 0 18px 60px rgba(0,0,0,.7);
+    background:#0a0c10;
+  }
+  .lb-stage.grab{cursor:grab}
+  .lb-stage.grabbing{cursor:grabbing}
+  .lb-hint{
+    position:absolute;left:50%;bottom:12px;transform:translateX(-50%);
+    background:rgba(8,12,17,.82);border:1px solid var(--edge);border-radius:999px;
+    padding:4px 12px;font-size:10px;color:var(--dim);letter-spacing:.06em;
+    pointer-events:none;transition:opacity .3s;white-space:nowrap;
+  }
+  .lb-hint.gone{opacity:0}
+  .lb-load{
+    position:absolute;left:50%;top:50%;width:26px;height:26px;margin:-13px 0 0 -13px;
+    border-radius:50%;border:2px solid #1d2733;border-top-color:var(--hot);
+    animation:spin .9s linear infinite;
+  }
+
+  /* ------------------------------------------------------------ reader --------- */
+  .rd{position:fixed;inset:0;z-index:70;background:#06080b;display:flex;flex-direction:column}
+  .rd-bar{
+    display:flex;align-items:center;gap:10px;padding:9px 12px;flex:0 0 auto;
+    border-bottom:1px solid var(--edge);background:#0b0f15;
+  }
+  .rd-body{flex:1;overflow-y:auto;padding:34px 20px 60px}
+  .rd-inner{max-width:76ch;margin:0 auto;font-size:13px;line-height:1.72;color:#c4d0dd}
+  .rd-inner h1, .rd-inner h2{
+    font-size:15px;letter-spacing:.2em;color:#eaf3ff;margin:0 0 22px;
+    font-weight:600;text-transform:uppercase;
+  }
+  .rd-inner h2{font-size:13px;margin:26px 0 12px;color:var(--hot);letter-spacing:.16em}
+  .rd-inner p{margin:0 0 15px}
+  .rd-inner strong{color:var(--amber);font-weight:600}
+  .rd-inner code{background:#161d27;border:1px solid var(--edge);border-radius:3px;padding:0 4px}
+  .rd-inner ul{margin:0 0 15px;padding-left:20px}
+  .rd-inner li{margin-bottom:5px}
+  .rd-inner hr{border:0;border-top:1px solid var(--edge);margin:22px 0}
+
+  @media (max-width:900px){
+    :root{--side-w:100%}
+    .layout{grid-template-columns:1fr;grid-template-rows:minmax(0,60vh) minmax(0,1fr)}
+    .layout.collapsed{grid-template-columns:1fr;grid-template-rows:1fr 0px}
+    .side{border-left:0;border-top:1px solid var(--edge)}
+    .brand p,.chips{display:none}
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <span class="mark" aria-hidden="true"></span>
+  <div class="brand">
+    <h1>KESTREL-VII</h1>
+    <p>procedural bullet-hell fighter · three.js, no assets</p>
+  </div>
+  <div class="chips" id="chips"></div>
+  <div class="spacer"></div>
+  <div class="tools">
+    <button class="tbtn" id="btnReport" title="Read the build report">Report</button>
+    <button class="tbtn" id="btnSceneTab" title="Open the scene on its own in a new tab">Scene ↗</button>
+    <button class="tbtn on" id="btnSide" title="Show or hide the gallery panel ( [ )">Panel</button>
+  </div>
+</header>
+
+<main class="layout" id="layout">
+  <section class="stage">
+    <iframe id="scene" src="build_fighter.html" title="KESTREL-VII live 3D scene"
+            allow="fullscreen"></iframe>
+    <div class="boot" id="boot">
+      <div class="ring" id="bootRing"></div>
+      <p id="bootMsg">building geometry…</p>
+    </div>
+  </section>
+
+  <aside class="side" id="side">
+    <div class="sect">
+      <h2>Live scene</h2>
+      <div class="rowbtns">
+        <button class="tbtn" id="btnReload">Reload scene</button>
+        <button class="tbtn" id="btnSceneTab2">Open full size ↗</button>
+      </div>
+      <p class="note">
+        The ship keeps its <b>own controls inside the frame</b>, bottom-left:
+        <b>Idle</b>, <b>Bank Left</b>, <b>Bank Right</b> and the camera presets.
+        Click the frame once to give it keyboard focus.
+      </p>
+    </div>
+
+    <div class="sect">
+      <h2>Build report</h2>
+      <button class="tbtn" id="btnReport2" style="width:100%">Read report.md</button>
+    </div>
+
+    <div class="sect">
+      <h2>Contact sheet</h2>
+      <div class="stack" id="sheetSlot"></div>
+    </div>
+
+    <div class="sect">
+      <h2>Renders</h2>
+      <div class="stack" id="shotSlot"></div>
+    </div>
+  </aside>
+</main>
+
+<!-- ------------------------------------------------------------------ lightbox -- -->
+<div class="lb" id="lightbox" role="dialog" aria-modal="true" aria-label="Render viewer" hidden>
+  <div class="lb-bar">
+    <div class="lb-id">
+      <span class="lb-label" id="lbLabel">—</span>
+      <span class="lb-sub" id="lbSub">—</span>
+    </div>
+    <div class="lb-ctl">
+      <button class="ib" id="lbPrev" title="Previous (←)">‹</button>
+      <button class="ib" id="lbNext" title="Next (→)">›</button>
+      <span class="sep"></span>
+      <button class="ib" id="lbOut" title="Zoom out (−)">−</button>
+      <span class="zoomval" id="lbZoom">100%</span>
+      <button class="ib" id="lbIn" title="Zoom in (+)">+</button>
+      <button class="ib wide" id="lbFit" title="Fit to window (0)">Fit</button>
+      <button class="ib wide" id="lbNat" title="Actual pixels (1)">1:1</button>
+      <span class="sep"></span>
+      <a class="ib" id="lbOpen" href="#" target="_blank" rel="noopener">File ↗</a>
+      <button class="ib x" id="lbClose" title="Close (Esc)">✕</button>
+    </div>
+  </div>
+  <div class="lb-stage" id="lbStage">
+    <img id="lbImg" alt="">
+    <div class="lb-load" id="lbLoad" hidden></div>
+    <div class="lb-hint" id="lbHint">scroll to zoom · drag to pan · double-click to zoom · ←/→ to browse</div>
+  </div>
+</div>
+
+<!-- -------------------------------------------------------------------- reader -- -->
+<div class="rd" id="reader" role="dialog" aria-modal="true" aria-label="Build report" hidden>
+  <div class="rd-bar">
+    <div class="lb-id">
+      <span class="lb-label">BUILD REPORT</span>
+      <span class="lb-sub" id="rdSrc">report.md</span>
+    </div>
+    <div class="lb-ctl">
+      <a class="ib" id="rdOpen" href="report.md" target="_blank" rel="noopener">File ↗</a>
+      <button class="ib x" id="rdClose" title="Close (Esc)">✕</button>
+    </div>
+  </div>
+  <div class="rd-body"><div class="rd-inner" id="rdBody"></div></div>
+</div>
+
+<!-- Inline copy used when report.md cannot be fetched (e.g. opened from file://). -->
+<script type="text/plain" id="reportFallback"># KESTREL-VII — procedural bullet-hell fighter
+**Design idea.** A twin-thrust interceptor composed for a top-down shooter: chiselled nose with a painted
+flash, twin cannon pods flanking it, faceted bubble canopy, then two shoulder engine blocks that carry the
+cranked swept wings, canted fins and dorsal intake slots, ending in twin nozzles. From above it reads as a
+symmetric arrow; amber markings against cyan exhaust keep the silhouette legible on a dark field.
+**Build.** One HTML file, three.js r160 from a CDN, no assets. Every vertex comes from in-script lofts,
+rounded profiles, plates and conformal decal patches; crease-angle normal splitting keeps panels hard and
+curves smooth. Studio = five fixed lights plus a PMREM environment baked from script-built softbox panels;
+an in-script bright-pass/blur/ACES composite draws the backdrop and bloom, identically for every render.
+**Budget.** 11,676 triangles; 6 PBR materials — HullCeramic, UndersideSlate, MarkingAmber, MachinedAlloy,
+CanopyGlass, ExhaustGlow (additive emissive). Markings are material zones plus decal patches: no text,
+logos or real-world insignia. Choices noted: flaps exist as extra named parts, and the guns are nose-flanking
+pods rather than underwing so they stay visible from directly overhead.
+**Parts (14).** Body, Canopy, Wing_L, Wing_R, Aileron_L, Aileron_R, Flap_L, Flap_R, Engine_L, Engine_R,
+Exhaust_L, Exhaust_R, Gun_L, Gun_R. Pivots: CG for Body, front hinge for Canopy, root leading edge for the
+wings, hinge axes for ailerons/flaps, intake lip for the engines, nozzle exit for the exhausts, pylon root
+for the guns.
+**Animation.** Buttons Idle / Bank Left / Bank Right. Idle is a seamless 2 s loop (pose at t=0 equals t=2
+exactly) with exhaust pulse, nozzle light, hover bob and roll wander. Each bank runs 0.80 s: 30° roll,
+differential ailerons, flaps down, yaw and slide into the turn, then return.
+**Time and iterations.** ~40 minutes wall clock, 7 render-and-fix rounds. Fixed along the way: a NaN in a
+decal sampler, part pivots applied twice, fin cant shearing about Y=0, belly details above the centreline,
+a nacelle taller than the fuselage, an intake poking through its own cowl, mirror-identical rather than
+differential aileron deflection.
+**With more time:** baked AO/curvature in the hull material, nozzle petal geometry and heat shimmer,
+decal LOD, and a wing-flex vertex shader.</script>
+
+<script>
+"use strict";
+/* ===========================================================================
+   KESTREL-VII showcase — a frame around the real deliverable, not a copy.
+   The 3D scene is build_fighter.html loaded in an iframe so it stays the single
+   source of truth. Everything here is chrome: gallery, lightbox, report reader.
+   =========================================================================== */
+
+const $ = id => document.getElementById(id);
+
+/* --------------------------------------------------------------- gallery ---- */
+const SHEET = {
+  id: 'sheet', src: 'renders/sheet.jpg', label: 'Contact sheet',
+  sub: 'all six views on one frame · 800×900 · JPEG', fit: true,
+};
+const SHOTS = [
+  { id: 'top',            src: 'renders/top.png',            label: 'Top-down',            sub: 'the silhouette read — how it plays' },
+  { id: 'front34',        src: 'renders/front34.png',        label: '3/4 front',           sub: 'nose, canopy and cannon pods' },
+  { id: 'side',           src: 'renders/side.png',           label: 'Side',                sub: 'profile, nacelle depth, fin cant' },
+  { id: 'rear34',         src: 'renders/rear34.png',         label: 'Rear 3/4',            sub: 'wing planform, winglets, nozzles' },
+  { id: 'bank_mid',       src: 'renders/bank_mid.png',       label: 'Mid-bank 30°',        sub: 'roll with differential ailerons' },
+  { id: 'exhaust_bright', src: 'renders/exhaust_bright.png', label: 'Idle exhaust peak',   sub: 'emissive plume at its brightest' },
+];
+// One flat list drives both the sidebar order and the lightbox ←/→ traversal.
+const ALL = [SHEET, ...SHOTS];
+
+function makeCard(item) {
+  const b = document.createElement('button');
+  b.className = 'card';
+  b.type = 'button';
+  b.setAttribute('aria-label', 'Open ' + item.label);
+  b.innerHTML =
+    '<span class="thumb' + (item.fit ? ' fit' : '') + '">' +
+      '<img src="' + item.src + '" alt="' + item.label + '" loading="lazy" decoding="async">' +
+      '<span class="zoom">view</span>' +
+    '</span>' +
+    '<span class="meta"><span class="t">' + item.label + '</span>' +
+    '<span class="s">' + item.sub + '</span></span>';
+  const ar = item.fit ? '8 / 9' : '4 / 3';
+  b.querySelector('.thumb').style.aspectRatio = ar;
+  b.addEventListener('click', () => openLightbox(item, b));
+  return b;
+}
+$('sheetSlot').appendChild(makeCard(SHEET));
+for (const s of SHOTS) $('shotSlot').appendChild(makeCard(s));
+
+/* ------------------------------------------------------------ header chips -- */
+const FALLBACK_STATS = { triangles: 11676, materials: 6, parts: 14 };
+function renderChips(st) {
+  $('chips').innerHTML =
+    '<span class="chip"><b>' + st.triangles.toLocaleString() + '</b> tris</span>' +
+    '<span class="chip"><b>' + st.materials + '</b> materials</span>' +
+    '<span class="chip"><b>' + st.parts + '</b> parts</span>';
+}
+renderChips(FALLBACK_STATS);
+
+/* --------------------------------------------------------------- the frame -- */
+const frame = $('scene'), boot = $('boot'), bootMsg = $('bootMsg');
+
+function hideBoot() { boot.classList.add('gone'); }
+function showBootErr(msg) {
+  $('bootRing').hidden = true;
+  bootMsg.className = 'err';
+  bootMsg.innerHTML = msg + '<br><br><a href="build_fighter.html" target="_blank" rel="noopener">' +
+                      'Open the scene directly ↗</a>';
+}
+
+// The frame posts no messages, so watch it two ways: introspect when same-origin
+// (http/https), otherwise fall back to the load event plus a short settle delay.
+// Both paths always resolve, so the page can never sit stuck behind the overlay.
+let bootTimer = 0;
+function watchFrame() {
+  clearInterval(bootTimer);
+  const t0 = Date.now();
+  let loaded = false;
+  const onLoad = () => { loaded = true; };
+  frame.addEventListener('load', onLoad);
+
+  const finish = () => {
+    clearInterval(bootTimer);
+    frame.removeEventListener('load', onLoad);
+    hideBoot();
+    readStats();
+  };
+
+  bootTimer = setInterval(() => {
+    const elapsed = Date.now() - t0;
+    // Right after a reload the old document can still answer for a beat, so do
+    // not trust a "ready" signal in the first moments.
+    const grace = elapsed > 400;
+    let introspectable = true, ready = false;
+    try {
+      const w = frame.contentWindow;
+      ready = !!(w && w.RENDER && w.RENDER.ready);
+    } catch (e) { introspectable = false; }   // file:// opaque origin
+
+    if (introspectable) {
+      if ((ready && grace) || elapsed > 30000) finish();
+      return;
+    }
+    // Cannot see inside: trust the load event, then let the geometry build settle.
+    if ((loaded && elapsed > 2200) || elapsed > 30000) {
+      const stuck = !loaded;
+      finish();
+      if (stuck) showBootErr('The scene did not report ready.');
+    }
+  }, 200);
+}
+watchFrame();
+
+function readStats() {
+  try {
+    const w = frame.contentWindow;
+    if (w && w.RENDER && w.RENDER.stats) {
+      const s = w.RENDER.stats();
+      renderChips({ triangles: s.triangles, materials: s.materials, parts: s.parts.length });
+    }
+  } catch (e) { /* keep the fallback numbers */ }
+}
+
+$('btnReload').addEventListener('click', () => {
+  boot.classList.remove('gone');
+  $('bootRing').hidden = false;
+  bootMsg.className = '';
+  bootMsg.textContent = 'building geometry…';
+  try {
+    frame.contentWindow.location.reload();
+  } catch (e) {
+    // file:// hands back an opaque frame whose location cannot be driven;
+    // re-pointing src is the only reliable way to reload it there.
+    const src = frame.getAttribute('src');
+    frame.removeAttribute('src');
+    void frame.offsetWidth;
+    frame.setAttribute('src', src);
+  }
+  watchFrame();   // the previous watcher already cleared itself
+});
+
+/* ------------------------------------------------------------- panel toggle -- */
+const layout = $('layout');
+function toggleSide(force) {
+  const collapse = (force === undefined) ? !layout.classList.contains('collapsed') : force;
+  layout.classList.toggle('collapsed', collapse);
+  $('btnSide').classList.toggle('on', !collapse);
+  $('btnSide').setAttribute('aria-expanded', String(!collapse));
+}
+$('btnSide').addEventListener('click', () => toggleSide());
+
+/* ---------------------------------------------------------------- lightbox --- */
+const lb = $('lightbox'), lbImg = $('lbImg'), lbStage = $('lbStage');
+let cur = -1, k = 1, tx = 0, ty = 0, fitScale = 1, naturalScale = 1;
+let opener = null;
+const clamp = (x, a, b) => x < a ? a : (x > b ? b : x);
+
+function apply() {
+  // Keep the zoomed image from drifting completely off stage.
+  const w = lbImg.clientWidth * k, h = lbImg.clientHeight * k;
+  const mx = Math.max(0, (w - lbStage.clientWidth) / 2) + 48;
+  const my = Math.max(0, (h - lbStage.clientHeight) / 2) + 48;
+  tx = clamp(tx, -mx, mx); ty = clamp(ty, -my, my);
+  lbImg.style.transform = 'translate(' + tx.toFixed(2) + 'px,' + ty.toFixed(2) + 'px) scale(' + k + ')';
+  lbStage.classList.toggle('grab', k > 1.01);
+  // Report scale relative to the image's real pixels, which is what "100%" means.
+  $('lbZoom').textContent = Math.round(fitScale * k * 100) + '%';
+}
+
+function setZoom(nk, cx, cy) {
+  nk = clamp(nk, 1, 12);
+  const r = lbStage.getBoundingClientRect();
+  if (cx === undefined) { cx = r.left + r.width / 2; cy = r.top + r.height / 2; }
+  // Keep the point under the cursor pinned while the scale changes.
+  const px = (cx - (r.left + r.width / 2) - tx) / k;
+  const py = (cy - (r.top + r.height / 2) - ty) / k;
+  k = nk;
+  if (k <= 1.001) { k = 1; tx = 0; ty = 0; }
+  else { tx = (cx - (r.left + r.width / 2)) - k * px; ty = (cy - (r.top + r.height / 2)) - k * py; }
+  apply();
+}
+
+function measure() {
+  // clientWidth ignores transforms, so this is the fitted size.
+  fitScale = lbImg.naturalWidth ? lbImg.clientWidth / lbImg.naturalWidth : 1;
+  naturalScale = fitScale > 0 ? 1 / fitScale : 1;
+}
+
+function show(item) {
+  cur = ALL.indexOf(item);
+  $('lbLabel').textContent = item.label;
+  $('lbSub').textContent = item.sub + ' · ' + item.src;
+  $('lbOpen').href = item.src;
+  k = 1; tx = 0; ty = 0;
+  lbImg.style.transform = 'none';
+  $('lbLoad').hidden = false;
+  $('lbHint').classList.remove('gone');
+  if (lbImg.dataset.src !== item.src) {
+    lbImg.dataset.src = item.src;
+    lbImg.onload = () => {
+      $('lbLoad').hidden = true;
+      measure(); apply();
+    };
+    lbImg.src = item.src;
+    if (lbImg.complete) { $('lbLoad').hidden = true; measure(); apply(); }
+  } else { $('lbLoad').hidden = true; measure(); apply(); }
+}
+
+function openLightbox(item, from) {
+  opener = from || null;
+  lb.hidden = false;
+  show(item);
+  $('lbClose').focus();
+  setTimeout(() => $('lbHint').classList.add('gone'), 2600);
+}
+function closeLightbox() {
+  lb.hidden = true;
+  if (opener) { opener.focus(); opener = null; }
+}
+function step(d) {
+  if (cur < 0) return;
+  show(ALL[(cur + d + ALL.length) % ALL.length]);
+}
+
+$('lbClose').addEventListener('click', closeLightbox);
+$('lbPrev').addEventListener('click', () => step(-1));
+$('lbNext').addEventListener('click', () => step(1));
+$('lbIn').addEventListener('click', () => setZoom(k * 1.4));
+$('lbOut').addEventListener('click', () => setZoom(k / 1.4));
+$('lbFit').addEventListener('click', () => { k = 1; tx = 0; ty = 0; apply(); });
+$('lbNat').addEventListener('click', () => setZoom(naturalScale));
+
+lbStage.addEventListener('wheel', e => {
+  e.preventDefault();
+  setZoom(k * Math.exp(-e.deltaY * 0.0016), e.clientX, e.clientY);
+}, { passive: false });
+
+lbStage.addEventListener('dblclick', e => {
+  if (k > 1.01) { k = 1; tx = 0; ty = 0; apply(); }
+  else setZoom(3, e.clientX, e.clientY);
+});
+
+// Pointer drag pans; a second pointer pinches.
+const ptrs = new Map();
+let pinchD = 0;
+lbStage.addEventListener('pointerdown', e => {
+  ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  lbStage.setPointerCapture(e.pointerId);
+  if (ptrs.size === 2) {
+    const [a, b] = [...ptrs.values()];
+    pinchD = Math.hypot(a.x - b.x, a.y - b.y);
+  }
+  lbStage.classList.add('grabbing');
+});
+lbStage.addEventListener('pointermove', e => {
+  const p = ptrs.get(e.pointerId);
+  if (!p) return;
+  if (ptrs.size === 2) {
+    p.x = e.clientX; p.y = e.clientY;
+    const [a, b] = [...ptrs.values()];
+    const d = Math.hypot(a.x - b.x, a.y - b.y);
+    if (pinchD > 0) setZoom(k * (d / pinchD), (a.x + b.x) / 2, (a.y + b.y) / 2);
+    pinchD = d;
+    return;
+  }
+  const dx = e.clientX - p.x, dy = e.clientY - p.y;
+  p.x = e.clientX; p.y = e.clientY;
+  if (k > 1.01) { tx += dx; ty += dy; apply(); }
+});
+function endPtr(e) {
+  ptrs.delete(e.pointerId);
+  if (ptrs.size < 2) pinchD = 0;
+  if (!ptrs.size) lbStage.classList.remove('grabbing');
+}
+lbStage.addEventListener('pointerup', endPtr);
+lbStage.addEventListener('pointercancel', endPtr);
+
+// Clicking the empty stage (not the image) closes, like a normal lightbox.
+lbStage.addEventListener('click', e => {
+  if (e.target === lbStage) closeLightbox();
+});
+
+window.addEventListener('resize', () => { if (!lb.hidden) { measure(); apply(); } });
+
+/* ----------------------------------------------------------------- reader ---- */
+const reader = $('reader');
+let reportHTML = null;
+
+// Line-driven rather than blank-line-driven: report.md is soft-wrapped with no
+// blank lines between sections, so a paragraph starts at each bold lead-in.
+function mdToHtml(md) {
+  const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const inline = s => esc(s)
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/`([^`]+)`/g, '<code>$1</code>');
+
+  const out = [];
+  let buf = [], mode = null;                 // mode: 'p' | 'ul'
+  const flush = () => {
+    if (!buf.length) return;
+    out.push(mode === 'ul'
+      ? '<ul>' + buf.map(l => '<li>' + inline(l) + '</li>').join('') + '</ul>'
+      : '<p>' + inline(buf.join(' ')) + '</p>');
+    buf = []; mode = null;
+  };
+
+  for (const raw of md.split(/\r?\n/)) {
+    const t = raw.trim();
+    if (!t) { flush(); continue; }
+    if (/^---+$/.test(t)) { flush(); out.push('<hr>'); continue; }
+
+    const h = /^(#{1,6})\s+(.*)$/.exec(t);
+    if (h) { flush(); const lv = Math.min(h[1].length, 6); out.push('<h' + lv + '>' + inline(h[2]) + '</h' + lv + '>'); continue; }
+
+    const li = /^[-*]\s+(.*)$/.exec(t);
+    if (li) { if (mode !== 'ul') flush(); mode = 'ul'; buf.push(li[1]); continue; }
+
+    // A bold lead-in opens a new paragraph; plain lines continue the current one.
+    if (/^\*\*/.test(t)) { flush(); mode = 'p'; buf.push(t); continue; }
+    if (mode === 'ul') flush();
+    if (!mode) mode = 'p';
+    buf.push(t);
+  }
+  flush();
+  return out.join('\n');
+}
+
+async function loadReport() {
+  if (reportHTML) return reportHTML;
+  let text = null;
+  if (location.protocol === 'http:' || location.protocol === 'https:') {
+    try {
+      const r = await fetch('report.md', { cache: 'no-store' });
+      if (r.ok) { text = await r.text(); $('rdSrc').textContent = 'report.md · live'; }
+    } catch (e) { /* fall through to the inline copy */ }
+  }
+  if (text === null) {
+    text = $('reportFallback').textContent;
+    $('rdSrc').textContent = 'report.md · inline copy';
+  }
+  reportHTML = mdToHtml(text);
+  return reportHTML;
+}
+
+async function openReader() {
+  reader.hidden = false;
+  $('rdBody').innerHTML = '<p style="color:#7d8b9c">loading…</p>';
+  $('rdBody').innerHTML = await loadReport();
+  $('rdClose').focus();
+}
+function closeReader() { reader.hidden = true; }
+
+$('btnReport').addEventListener('click', openReader);
+$('btnReport2').addEventListener('click', openReader);
+$('rdClose').addEventListener('click', closeReader);
+
+/* ------------------------------------------------------------- shortcuts ----- */
+window.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    if (!reader.hidden) { closeReader(); return; }
+    if (!lb.hidden) { closeLightbox(); return; }
+    return;
+  }
+  if (!reader.hidden) return;
+  if (!lb.hidden) {
+    if (e.key === 'ArrowLeft') { step(-1); e.preventDefault(); }
+    else if (e.key === 'ArrowRight') { step(1); e.preventDefault(); }
+    else if (e.key === '+' || e.key === '=') { setZoom(k * 1.4); e.preventDefault(); }
+    else if (e.key === '-' || e.key === '_') { setZoom(k / 1.4); e.preventDefault(); }
+    else if (e.key === '0') { k = 1; tx = 0; ty = 0; apply(); }
+    else if (e.key === '1') { setZoom(naturalScale); }
+    return;
+  }
+  if (e.key === '[') toggleSide();
+});
+</script>
+</body>
+</html>
