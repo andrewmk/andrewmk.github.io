@@ -2577,14 +2577,6 @@ function engineGreebles(side) {
       0.014, 0.011, RV_MET);
   }
 
-  // boundary layer diverter at the intake lip
-  {
-    const p = engTopPatch(side, -0.60, -0.44, 0.36, 0.92);
-    const fr = gFrame(p, 0.5, 0.5, {});
-    boxOn(solid, { p: fr.p.clone().addScaledVector(fr.n, 0.010), n: fr.n, t: fr.t, b: fr.b },
-      spanU(p, 0, 1, 0.5) * 0.5, 0.010, spanV(p, 0, 1, 0.5) * 0.5,
-      { cap: MAT.HULL, side: MAT.DARK });
-  }
   // vortex generator row along the flank
   for (let i = 0; i < 5; i++) {
     const z = -0.30 + i * 0.145;
@@ -2661,12 +2653,6 @@ function gunGreebles(side) {
     const fr = gFrame(gunPatch(side, -1.62, -1.42, 0.02, 0.10), 0.5, 0.5, {});
     boxOn(solid, { p: fr.p.clone().addScaledVector(fr.n, 0.010), n: fr.n, t: fr.t, b: fr.b },
       0.055, 0.013, 0.042, { cap: MAT.HULL, side: MAT.DARK });
-  }
-  // blast tube deflector above the muzzles
-  {
-    const c = new THREE.Vector3(0.40 * side, 0.150, -2.08);
-    boxOn(solid, frameAt(c, new THREE.Vector3(0, 1, 0), new THREE.Vector3(0, 0, 1)),
-      0.052, 0.007, 0.105, { cap: MAT.MET, side: MAT.DARK });
   }
   attachDetail(g, solid, nm + '_Greebles', { geom: { crease: 42 } });
 }
@@ -2946,15 +2932,6 @@ function wingPanelNetwork(side) {
     gSeam(flat, wingPatch(side, W.x0 + 0.12, W.x1 - 0.16, t - 0.005, t + 0.005, false),
       0.02, 0.98, 0.5, 'u', { nu: 14, w: 0.006, rivetPitch: 0.26 });
   }
-
-  // vortex generator rows ahead of the spar and ahead of the control surfaces
-  for (const [t, n] of [[0.135, 9], [0.245, 8], [0.475, 7]]) {
-    gVortexRow(solid, wingPatch(side, W.x0 + 0.22, W.x1 - 0.30, t - 0.004, t + 0.004, true),
-      0.02, 0.98, 0.5, n, { hx: 0.008, stand: 0.013, hz: 0.028, tilt: 0.55 });
-  }
-  // a second, smaller row inboard where the section is thickest
-  gVortexRow(solid, wingPatch(side, W.x0 + 0.10, 1.70, 0.345, 0.353, true),
-    0.02, 0.98, 0.5, 6, { hx: 0.007, stand: 0.010, hz: 0.022, tilt: 0.5 });
 
   // wing walkway: anti-slip strip out to thetip, as a darker riveted band
   gSeam(flat, wingPatch(side, W.x0 + 0.34, W.x1 - 0.34, 0.088, 0.104, true),
