@@ -22,7 +22,7 @@ sheet, fine grain the studio lights pick up once they rake across, oil running a
 along Z, broad blotchy oil staining aft of the machinery bays, damp grime held in recesses, and heat bloom
 around the nozzle axes. Effects sample a ship-space `aShip` vertex attribute rather than object space, so
 weathering stays put on a part that animates and lines up continuously across part boundaries.
-**Budget.** 61,458 triangles; 17 materials — the seven original PBR slots (HullCeramic,
+**Budget.** 63,738 triangles; 17 materials — the seven original PBR slots (HullCeramic,
 UndersideSlate, MarkingAmber, MachinedAlloy, PaintedFastener, CanopyGlass, ExhaustGlow), eight
 stencil slots (one per sticker image) and two navigation-lens slots. Markings are material zones
 plus decal patches.
@@ -177,7 +177,7 @@ quarter turn. Patch aspect is matched to the source image, or the letters squash
 is blocked as cross-origin — so double-clicking the HTML requested twenty-odd maps, failed every
 one, and spammed CORS errors while the hull quietly rendered bare. The texture layer is now
 switched off up front on `file:` rather than failing per map, so the page still loads and still
-reads as a ship (61,458 tris, zero console errors) instead of half-working. The count is the same
+reads as a ship (63,738 tris, zero console errors) instead of half-working. The count is the same
 over http — the texture layer is a set of maps, not geometry. Textures total 6.5 MB across 42 files; provenance and
 licences are in `textures/SOURCES.md`, including the five downloaded sets that were inspected,
 rejected for looking synthetic, and deleted.
@@ -206,6 +206,37 @@ camera. Two edges needed care: the top-down preset sits essentially on the +Y po
 clamp tilts it off vertical, so the clamp yields to the base direction; and dragging into that pole used to
 bank an offset it could not use, leaving the camera sticky until the user dragged back far enough to
 unwind it, so the accumulated offset is now clamped to the range the clamp can actually reach.
+**The intakes were sealed shut, and the seal was not in the duct.** Each engine mouth read as a hole
+punched in the block rather than as a duct, and the reason was a surface nobody was looking at: the
+nacelle loft capped its own front ring with a flat `UndersideSlate` fan, and that fan sat **0.004
+behind the intake lip**. So the first thing behind the rim was a flat dark plate spanning the whole
+opening, and everything authored to be seen inside it was unreachable — including the duct's own rear
+cap, and the compressor face built deeper still, which had been invisible from the day it was written.
+Two sealed mouths, one of them hiding a part.
+
+So the nose is opened and the intake is built as one assembly that fills the hole it leaves: a face
+plate with a hole in it, a lip **rolled** forward off that hole rather than laid flat on the face (a
+flat annulus with both its rings at the same z reads as a frame glued to the skin however metal it
+is), an unsealed duct converging slightly so its wall changes angle to the light along its length,
+and a fan face at the bottom. The face is a round disc in a rectangular duct, in value breaks rather
+than shapes — at the framings that show the intake it is about 20 px across, where modelled blades
+would alias into moiré. `Engine_*_Compressor` is gone: the fan face replaced it, and leaving it would
+have been the same fault again, dead geometry nobody can see.
+
+**Two things the intakes taught.** (i) *A duct's wall faces the axis, not outward.* Every other
+surface in this file is wound outward and `addMesh` settles the winding from the spec's signed volume;
+a cavity is the one surface whose correct facing is the opposite, so the intake is wound by hand and
+added `solid: false`. Two rules fall out of `cross(v1-v0, v2-v0)` for a loft whose points run
+counter-clockwise — a ring that **grows** along the step faces forward, and a ring that moves **aft**
+faces outboard — so a cavity is lofted aft-to-forward and a proud surface forward-to-aft. Get one
+backwards and the surface is simply culled, which looks exactly like the old flat mouth. (ii) *Build
+one side and mirror it, don't build each side.* Negating x is orientation-reversing, so a loop written
+`x * side` comes out indexed in the opposite direction to the mirrored nose ring it has to meet. The
+first version did that and the port plate's quads twisted into a pinwheel. Nothing in a render said so;
+the measurement did — the port plate's normals averaged **-0.53** forward against the starboard's
+**-0.72**, and 3,542 of its 3,888 vertices were not the starboard's mirror. Both numbers are equal now.
+Mirroring a finished mesh and its winding together is the whole fix.
+
 **Time and iterations.** ~40 minutes wall clock for the base ship, then a further detail pass across 10
 render-and-fix rounds. Fixed along the way: a NaN in a decal sampler, part pivots applied twice, fin cant
 shearing about Y=0, belly details above the centreline, a nacelle taller than the fuselage, an intake

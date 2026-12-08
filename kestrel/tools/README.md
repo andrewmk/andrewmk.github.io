@@ -92,3 +92,26 @@ All seven presets in `VIEWS` sit above the horizon (`dir.y` > 0), so the undersi
 ship is only reachable by dragging the camera under it. The harness does that with real
 pointer events — `orbit.el += dy * rotSpeed` and `orbitDir` reads `phi - el`, so dragging
 *up* pushes phi toward `maxPhi`. `--no-below` skips it.
+
+The same trick reaches framings too close for any preset. `intake` is one such, and it is the
+reason `--views intake` exists: the whole-hull presets put a 0.30-unit engine mouth at about
+30 px, which is too small to judge whether a duct has depth in it.
+
+```sh
+node tools/shot.mjs --views intake --out renders/after
+```
+
+**These are not `VIEWS` entries, and must not become them.** Every key in `VIEWS` becomes a HUD
+button, so adding one changes what the page shows a visitor in order to serve a diagnostic. `CLOSEUPS`
+maps a harness-only name to a base preset plus pixel drags and a wheel total, and the views loop
+resolves it separately from the page's own list.
+
+The camera cannot be placed from outside — `window.RENDER.orbit()` is a getter — so a close-up is
+driven with the real events a hand produces: a drag to aim, a wheel to zoom to `ORBIT.minZoom`.
+Because it is driven that way, **where it lands depends on how far the pole clamp lets the drags
+carry**, so every shot records the `az`/`el`/`zoom`/`dir` it actually resolved to rather than
+asserting the numbers asked for. Compare two runs by those fields, not by the ones in `CLOSEUPS`.
+
+The target stays the hull's centre, so the mouth sits off-axis rather than centred. That is fine for
+a diagnostic, because the point is to crop it: render at `--width 3840 --height 2880` and crop, which
+is how the intake defect was found and how the fix was measured.
