@@ -22,7 +22,7 @@ sheet, fine grain the studio lights pick up once they rake across, oil running a
 along Z, broad blotchy oil staining aft of the machinery bays, damp grime held in recesses, and heat bloom
 around the nozzle axes. Effects sample a ship-space `aShip` vertex attribute rather than object space, so
 weathering stays put on a part that animates and lines up continuously across part boundaries.
-**Budget.** 62,226 triangles; 17 materials — the seven original PBR slots (HullCeramic,
+**Budget.** 61,458 triangles; 17 materials — the seven original PBR slots (HullCeramic,
 UndersideSlate, MarkingAmber, MachinedAlloy, PaintedFastener, CanopyGlass, ExhaustGlow), eight
 stencil slots (one per sticker image) and two navigation-lens slots. Markings are material zones
 plus decal patches.
@@ -41,16 +41,17 @@ rather than a pulsing bulb. The period is 1.0 s — about 60 flashes per minute,
 equipment runs at, and a divisor of the 2 s idle loop so the ship still closes on itself.
 `NAV_FLOOR` is deliberately not a dim strobe; it is the **lens**. An unlit position light is still a
 piece of dark coloured glass, so without a floor the lamp would blink between "very bright" and "a
-hole in the wing". Each lamp also carries a PointLight so the flash actually washes the tip and
-leading edge in its own colour, which is what sells it as a light rather than as bright paint; the
-two lamps take the same spanwise vertex bend as the skin they sit on, or they would drift off the
-tip as the wing loaded up in a bank.
+hole in the wing". Each lamp also throws real light: the flash washes the tip and the leading edge
+around it in its own colour, which is what sells it as a light rather than as bright paint. That wash
+is now a shader term rather than a `PointLight`, for the reason given below. Either way each lamp
+rides the same spanwise vertex bend as the skin it sits on, or it would drift off the tip as the wing
+loaded up in a bank.
 
 **Two bugs the lights exposed, both found by measurement rather than by eye.**
 (i) Tracking the tip surfaced that the "seamless" 2 s idle loop was **not** seamless: the wing-gust
 harmonics were 1.7 and 3.1, and a harmonic that is not an integer does not complete a whole number
 of cycles per loop, so the wing sat in a slightly different place at t=0 than at t=2. The flex is
-only a hundredth of a ship unit, which is why nobody had seen it; on a PointLight it became visible.
+only a hundredth of a ship unit, which is why nobody had seen it; on a light it became visible.
 Now 2 and 3, and the seam measures exactly zero across 1,625 sampled values.
 (ii) The lamps were updated *before* `uFlex` was assigned in the same frame, so the wash lagged the
 fixture it came from by a frame — invisible at rest, wrong on a wing that moves every frame. The
@@ -58,10 +59,42 @@ block now runs after the flex is set. A related trap: capturing each lamp's rest
 first `applyPose` made the result depend on which frame ran first, so it is captured at build time
 instead.
 
-One accepted limitation: nothing in the scene casts shadows, so the tip lamps bleed faintly onto the
-wing underside. It is only reachable by dragging the camera below the ship — all seven preset
-framings sit above the horizon — and shortening the light range does not help, because the leak is
-transmission through a thin wing rather than long spill. Shadow maps would cost more than it is worth.
+**The tip lamps used to bleed through the wing, and the fix is occlusion rather than a shorter
+range.** This was recorded as an accepted limitation — *"nothing in the scene casts shadows, so the
+tip lamps bleed faintly onto the wing underside… shortening the light range does not help, because
+the leak is transmission through a thin wing"* — and it is worth naming what the measurement added
+to that. The first question was whether it was a wiring fault at all: raycasting every surface the
+lamps can reach, from below the ship where the leak shows, **all twelve have the wing's own top skin
+between them and the lamp**. The lamp sits 0.082 above the top skin at the tip and the wing runs a
+further 0.188 outboard of it, so a conduit or sensor blister hanging below the span is well inside
+the 1.5 cutoff at dotNL 0.32–0.43. Missing occlusion, not a lamp on the wrong side of the airframe.
+
+Shadow maps were the honest fix and are not available here. Switching on `renderer.shadowMap` makes
+every material in the scene fail to compile — the weathering and flex passes inject GLSL through
+`onBeforeCompile`, and the shadowmap chunks do not survive it — so the frame renders black and does
+not recover when it is switched back off. Light layers are no help either: three.js tests a light's
+layers against the **camera**, not against candidate receivers, so moving a lamp to another layer
+removes it from the whole ship.
+
+So the wash is computed in the same injected fragment stage as the weathering, from a uniform per
+lamp, and it is gated: a surface takes the lamp only if its ship-space normal faces the same way as
+the skin the lamp is actually mounted on, which `navFixture` already derives from `wingSurf`. That is
+a statement about the fixture rather than a tuned threshold, and both sides of the comparison live in
+ship space, so it holds as the ship rolls. The falloff reproduces three.js's own point-light window
+and the term is multiplied by albedo like any other diffuse light, so it reads the same as the lamps
+it replaced.
+
+What that bought, measured from below the ship with lamps on versus off: **448 px of wash where it
+should not be, down to 145** at the gain the file ships with — and those 145 are the fixture itself
+and the winglet edge, not transmission. From above, comparing against the original at the same clock and resolution, **every
+one of the 31,232 changed pixels falls on the wingtip columns**; nothing on the hull moved, so the
+look the report asked for is intact. Two things worth recording about the tuning. The wash is driven
+by the same `strobe` envelope as the lens, which is checkable rather than assumable: at the dark
+point of the cycle the gain is irrelevant, and gain 0 renders pixel-identical to any other gain.
+And the gain is not free — pushing the wash from a fifth to four-fifths of the original's footprint
+took the below-ship leak only from 87 px to 145, because the gate closes the transmission path no
+matter how hot the lamp runs.
+
 Choices noted: flaps exist as extra named parts, and the guns are nose-flanking pods rather
 than underwing so they stay visible from directly overhead.
 
@@ -144,8 +177,8 @@ quarter turn. Patch aspect is matched to the source image, or the letters squash
 is blocked as cross-origin — so double-clicking the HTML requested twenty-odd maps, failed every
 one, and spammed CORS errors while the hull quietly rendered bare. The texture layer is now
 switched off up front on `file:` rather than failing per map, so the page still loads and still
-reads as a ship (61,302 tris, zero console errors) instead of half-working. Over
-http it is 62,226 tris. Textures total 6.5 MB across 42 files; provenance and
+reads as a ship (61,458 tris, zero console errors) instead of half-working. The count is the same
+over http — the texture layer is a set of maps, not geometry. Textures total 6.5 MB across 42 files; provenance and
 licences are in `textures/SOURCES.md`, including the five downloaded sets that were inspected,
 rejected for looking synthetic, and deleted.
 
@@ -178,5 +211,9 @@ render-and-fix rounds. Fixed along the way: a NaN in a decal sampler, part pivot
 shearing about Y=0, belly details above the centreline, a nacelle taller than the fuselage, an intake
 poking through its own cowl, mirror-identical rather than differential aileron deflection, and the four
 detail-pass defects above.
-**With more time:** baked AO/curvature in the hull material, heat shimmer off the nozzles, decal LOD,
-and a wing-flex vertex shader.
+**With more time:** decal LOD. Three items formerly listed here have since landed and are no longer
+outstanding: baked cavity/curvature (`vCav`, a mean curvature read off the vertex Laplacian, worn
+into the recess-darkening and edge-burnished terms), heat shimmer off the nozzles (a composite-pass
+refraction driven by the same throttle pulse), and the wing-flex vertex shader (`uFlex`, shared by
+the skin and the tip lamps). The triangle and material counts above were re-measured against the
+current file rather than carried forward.
