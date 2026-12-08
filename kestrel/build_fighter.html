@@ -2548,12 +2548,29 @@ const exhR = buildExhaust(1);
 const exhL = buildExhaust(-1);
 
 /* --------------------------------------------------------------- Guns -------------- */
-// [z, xInner, xOuter, yTop, yBottom]
+/* [z, xInner, xOuter, yTop, yBottom]
+
+   The blunt first station is the chisel, and it is a choice: an ogive and a bulb were rendered
+   and rejected. Do not smooth it out without looking at them again — kestrel/guns.md. */
 const GUN_TAB = [
-  [-2.04, 0.150, 0.545, 0.115, -0.070], [-1.94, 0.130, 0.598, 0.150, -0.095],
+  [-2.26, 0.235, 0.498, 0.030, -0.018], [-2.04, 0.150, 0.545, 0.115, -0.070],
+  [-1.94, 0.130, 0.598, 0.150, -0.095],
   [-1.62, 0.120, 0.612, 0.162, -0.102], [-1.28, 0.120, 0.586, 0.150, -0.098],
   [-1.05, 0.132, 0.516, 0.118, -0.082],
 ];
+/** One 20-gon of a gun barrel at radius r, station z, on the given side; the y offset puts the
+    bore axis slightly below the barrel's centreline. The mirrored ring is walked backwards so
+    both sides come out counter-clockwise — every hand-wound cavity in this file is written for
+    one. Same point set, so nothing moves. See kestrel/geometry.md. */
+function barrelRing(bx, r, side, z) {
+  const ring = [];
+  for (let i = 0; i < 20; i++) {
+    const a = i / 20 * Math.PI * 2;
+    ring.push(new THREE.Vector3((bx + Math.cos(a) * r) * side, Math.sin(a) * r - 0.004, z));
+  }
+  if (side < 0) ring.reverse();
+  return ring;
+}
 const gunXo = curve1D(GUN_TAB.map(r => [r[0], r[2]]));
 const gunYt = curve1D(GUN_TAB.map(r => [r[0], r[3]]));
 const gunYb = curve1D(GUN_TAB.map(r => [r[0], r[4]]));
@@ -2576,21 +2593,31 @@ function buildGun(side) {
   });
   addMesh(g, spec, nm + '_Pod', { geom: { crease: 38 } });
 
-  // twin barrels with muzzle brakes
+  /* Twin barrels with muzzle brakes, lofted muzzle-to-pod — the direction a proud surface
+     wants — and left uncapped at the mouth so the bore can be seen into. `solid: false`
+     because an open surface has no volume for orientOutward to read, so this loft's direction
+     is what settles its winding. kestrel/guns.md. */
   const bar = new Spec();
   for (const bx of [0.30, 0.50]) {
-    const rings = [[-2.04, 0.040], [-2.20, 0.034], [-2.42, 0.031], [-2.47, 0.046], [-2.545, 0.046], [-2.585, 0.028]]
-      .map(([z, r]) => {
-        const ring = [];
-        for (let i = 0; i < 20; i++) {
-          const a = i / 20 * Math.PI * 2;
-          ring.push(new THREE.Vector3((bx + Math.cos(a) * r) * side, Math.sin(a) * r - 0.004, z));
-        }
-        return ring;
-      });
-    loft(bar, rings, { matAt: i => (i >= 2 && i <= 4 ? MAT.DARK : MAT.MET), capStart: { mat: MAT.DARK }, capEnd: { mat: MAT.DARK } });
+    const rings = [[-2.04, 0.040], [-2.20, 0.034], [-2.42, 0.031], [-2.47, 0.046], [-2.545, 0.046],
+      [-2.576, 0.036], [-2.588, 0.030]].reverse()
+      .map(([z, r]) => barrelRing(bx, r, side, z));
+    loft(bar, rings, { matAt: i => (i <= 3 ? MAT.DARK : MAT.MET), capEnd: { mat: MAT.DARK } });
   }
-  addMesh(g, bar, nm + '_Barrels', { geom: { crease: 40 } });
+  addMesh(g, bar, nm + '_Barrels', { solid: false, geom: { crease: 40 } });
+
+  /* Bores. A hand-wound cavity, added solid:false like the intake duct. One chain does three
+     jobs: aft-to-forward at a constant radius gives the inward-facing wall, then a *growing*
+     annulus at the muzzle plane gives the face. The floor is a cap, and a cap only faces
+     forward when the loop is walked backwards. kestrel/geometry.md. */
+  const bore = new Spec();
+  for (const bx of [0.30, 0.50]) {
+    const deep = barrelRing(bx, 0.018, side, -2.540);
+    loft(bore, [deep, barrelRing(bx, 0.018, side, -2.588), barrelRing(bx, 0.030, side, -2.588)],
+      { mat: MAT.DARK });
+    capForward(bore, deep, MAT.DARK);
+  }
+  addMesh(g, bore, nm + '_Bore', { solid: false, geom: { crease: 40 } });
 
   // muzzle glow
   const mz = new Spec();
