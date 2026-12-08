@@ -22,10 +22,10 @@ sheet, fine grain the studio lights pick up once they rake across, oil running a
 along Z, broad blotchy oil staining aft of the machinery bays, damp grime held in recesses, and heat bloom
 around the nozzle axes. Effects sample a ship-space `aShip` vertex attribute rather than object space, so
 weathering stays put on a part that animates and lines up continuously across part boundaries.
-**Budget.** 63,738 triangles; 17 materials — the seven original PBR slots (HullCeramic,
+**Budget.** 67,002 triangles; 18 materials — the seven original PBR slots (HullCeramic,
 UndersideSlate, MarkingAmber, MachinedAlloy, PaintedFastener, CanopyGlass, ExhaustGlow), eight
-stencil slots (one per sticker image) and two navigation-lens slots. Markings are material zones
-plus decal patches.
+stencil slots (one per sticker image), two navigation-lens slots and FanAlloy. Markings are material
+zones plus decal patches.
 
 **Navigation lights.** Red to port, green to starboard, flashing on one shared circuit so the pair
 strikes together — which way round they go is the convention, not a palette choice, and it is the
@@ -177,7 +177,7 @@ quarter turn. Patch aspect is matched to the source image, or the letters squash
 is blocked as cross-origin — so double-clicking the HTML requested twenty-odd maps, failed every
 one, and spammed CORS errors while the hull quietly rendered bare. The texture layer is now
 switched off up front on `file:` rather than failing per map, so the page still loads and still
-reads as a ship (63,738 tris, zero console errors) instead of half-working. The count is the same
+reads as a ship (67,002 tris, zero console errors) instead of half-working. The count is the same
 over http — the texture layer is a set of maps, not geometry. Textures total 6.5 MB across 42 files; provenance and
 licences are in `textures/SOURCES.md`, including the five downloaded sets that were inspected,
 rejected for looking synthetic, and deleted.
@@ -218,10 +218,50 @@ So the nose is opened and the intake is built as one assembly that fills the hol
 plate with a hole in it, a lip **rolled** forward off that hole rather than laid flat on the face (a
 flat annulus with both its rings at the same z reads as a frame glued to the skin however metal it
 is), an unsealed duct converging slightly so its wall changes angle to the light along its length,
-and a fan face at the bottom. The face is a round disc in a rectangular duct, in value breaks rather
-than shapes — at the framings that show the intake it is about 20 px across, where modelled blades
-would alias into moiré. `Engine_*_Compressor` is gone: the fan face replaced it, and leaving it would
+and a fan at the bottom. `Engine_*_Compressor` is gone: the fan replaced it, and leaving it would
 have been the same fault again, dead geometry nobody can see.
+
+**The first fan was a disc, and it was wrong twice over.** It was built as concentric bands in value
+breaks rather than shapes, on the reasoning that at the framings that show the intake it is about 20 px
+across and modelled blades would alias into moiré. Both halves of that were wrong. The value breaks
+let the skin's panel seams and rivet rows run straight across it — the skin maps are sampled triplanar
+from ship space at a per-material weight, `MachinedAlloy` carries one at 0.50, and on a surface a few
+tenths of a ship unit across a seam lands in the middle of it. `?notex` proved the attribution in one
+render: the page's own hook zeroes the photographic terms, and the seam cross and every rivet vanished
+with them, which also cleared the procedural per-panel tone break, since that is not behind the hook.
+And "too small for blades" was a guess about legibility, not a measurement — at 26 blades the pitch is
+about 20 px at the tip in the close-up, so they were never going to moiré.
+
+So the fan is now blades. Four things had to be got right, and three of them were found by looking
+rather than by reasoning:
+
+- **The chord's angle decides whether they read at all.** The first build gave each blade a chord whose
+  axial rise was 2.6× its tangential run, which puts the blade's normal on the tangential rather than
+  the axial axis — so from the front every blade is a thin line and twenty-six of them are a whirlpool
+  of edges. The chord now sits at 34° to the plane of rotation.
+- **The chord must not fill the pitch.** At a chord that just reaches the next blade the twenty-six
+  close into a solid disc with slits in it — the flat fan face this replaced, wearing a different coat.
+  A flat-emissive diagnostic render settled that this was a proportion problem and not missing
+  geometry: the ring came out complete and evenly spaced. The chord now covers 0.72 of the pitch.
+- **The spinner's rim has to sit behind the blade roots.** Built flush with them, twenty-six roots
+  crossed it and the silhouette came out sawtoothed. A short collar running aft of the roots hides the
+  rim, so the blades grow out of the spinner's flank.
+- **The fan is machinery, so it got its own material.** `FanAlloy` is machined like `MachinedAlloy`
+  with the skin term at zero. Zeroing the weight on `MachinedAlloy` itself would have been a smaller
+  diff and would also have stripped panelling from the nozzle ring, the tail trim band, the canopy
+  rails, every polished leading edge and the nose shoulder.
+
+The blades are built in their own spec, because each is a closed solid and `orientOutward` can settle
+their winding from the signed volume — worth more here than anywhere else, since a blade's rings are
+cross-sections perpendicular to the radius and neither winding rule above was derived for that shape.
+The mirror-then-flip is one helper applied to both specs, so the intake and the blades cannot drift
+apart.
+
+**Verified against the committed build.** Nine views re-rendered at identical settings on hardware
+(ANGLE/NVIDIA Vulkan, RTX 5060 Ti): `gamecam`, `side`, `rear34`, `bankCam`, `exhaust`, `top` and
+`below_horizon` are **pixel-identical**; `front34` differs by 39 px in an 8×11 box at the port intake;
+`intake` by 6,792 px (0.63%), all inside the mouth. 63,738 → 67,002 tris, 17 → 18 materials, zero
+console errors.
 
 **Two things the intakes taught.** (i) *A duct's wall faces the axis, not outward.* Every other
 surface in this file is wound outward and `addMesh` settles the winding from the spec's signed volume;

@@ -167,7 +167,7 @@ function angularResample(loop, n) {
 const MAT = { HULL: 0, DARK: 1, ACC: 2, MET: 3, GLASS: 4, GLOW: 5, FAST: 6,
               ST_NOSTEP: 7, ST_HAZARD: 8, ST_SERIAL: 9, ST_DANGER: 10,
               ST_CAUTION: 11, ST_WALKWAY: 12, ST_RESCUE: 13, ST_PANELID: 14,
-              NAV_R: 15, NAV_G: 16 };
+              NAV_R: 15, NAV_G: 16, FAN: 17 };
 
 class Spec {
   constructor() { this.pos = []; this.a = []; this.uv = []; this.idx = []; this.mat = []; }
@@ -731,6 +731,14 @@ const DarkMat = new THREE.MeshStandardMaterial({ name: 'UndersideSlate', color: 
 // there is nothing to gain from culling it.
 const AccentMat = new THREE.MeshStandardMaterial({ name: 'MarkingAmber', color: 0xef6f14, metalness:0.10, roughness: 0.46, envMapIntensity: 0.85, side: THREE.DoubleSide });
 const MetalMat = new THREE.MeshStandardMaterial({ name: 'MachinedAlloy', color: 0x6b737d, metalness: 0.80, roughness: 0.38, envMapIntensity: 0.95 });
+/* The engine's rotating assembly: fan blades and spinner. It is machined like the alloy
+   above, but carries none of its skin terms. MachinedAlloy is called with skin 0.50 and the
+   skin maps are sampled triplanar from aShip, so the seams land on every surface that
+   material touches; on the hull and the nacelles that reads as machined panelling, and on a
+   fan face a few tenths of a ship unit across it puts a seam straight through the part.
+   A fan is machinery, not skin, so it gets its own slot rather than losing panelling to
+   every other machined surface on the ship. See SPEC.md, Machinery carries no panelling. */
+const FanMat = new THREE.MeshStandardMaterial({ name: 'FanAlloy', color: 0x7b838d, metalness: 0.50, roughness: 0.50, envMapIntensity: 1.15 });
 // Fasteners are painted over like the skin they sit in; only a slight tone break
 // and a touch more sheen separate them from the surrounding panel.
 const FastMat = new THREE.MeshStandardMaterial({ name: 'PaintedFastener', color: 0x79828e, metalness: 0.22, roughness: 0.66, envMapIntensity: 0.42 });
@@ -869,8 +877,11 @@ const decMats = DECAL_FILES.map(([slot, file]) => {
   }
   return m;
 });
+/* Order is the material index and must match MAT above; the two navigation lamps and the
+   eight decal patches sit between PaintedFastener and FanAlloy. toGeometry derives its
+   groups from MATS.length, so appending here is all a new slot needs. */
 const MATS = [HullMat, DarkMat, AccentMat, MetalMat, GlassMat, GlowMat, FastMat,
-              ...decMats, NavRedMat, NavGreenMat];
+              ...decMats, NavRedMat, NavGreenMat, FanMat];
 
 /* ------------------------------------------------------------- texture library ----
    CC0 PBR maps from ambientCG, flattened into textures/<assetId>/{color,normal,
@@ -1327,6 +1338,15 @@ weather(FastMat, 17.3, {
   streak: 0.55, scorch: 0.00, grain: 0.70, tone: 0.045, batch: 0.06, wear: 0.40,
   skin: 0.26, skinScale: 0.46, paint: 0.00,
   grime: 0.24, dust: 0.16, rust: 0.16,
+});
+/* No skin, no paint: the fan is the one machined surface on the ship that carries no
+   airframe panelling, and every term that is left is there to keep it from reading as
+   bare plastic. Grime and dust stay low but nonzero, because a fan that is perfectly
+   clean next to a weathered intake reads as unlit geometry rather than as a part. */
+weather(FanMat, 19.7, {
+  streak: 0.30, scorch: 0.00, grain: 0.60, tone: 0.040, batch: 0.05, wear: 0.55,
+  skin: 0.00, skinScale: 0.40, paint: 0.00,
+  grime: 0.20, dust: 0.14, rust: 0.10,
 });
 
 /* ---------------------------------------------------------- navigation wash --------
@@ -2194,35 +2214,142 @@ function buildEngine(side) {
       .map(([z, f]) => shrink(inner, f).map(p => new THREE.Vector3(p.x, p.y, z)));
     loft(ik, duct, { mat: MAT.DARK });
 
-    /* Fan face at the bottom of the duct: a round face in the rectangular duct, built in
-       four bands at one point count. A value break survives downscaling and a shape does
-       not — at the framings that show the intake this face is ~20 px across, where
-       modelled blades would alias into moiré. Inner ring first every time, so each band
-       faces forward. The hub stands 0.020 proud of the face and is a quarter of the fan's
-       diameter, which is where a real one sits. */
+    /* ---- the fan ----------------------------------------------------------
+       A round fan sits in a rectangular duct: a dark plate closes the duct's rear around
+       a circular opening, blades and spinner fill that opening, and the cavity behind them
+       is a throat flaring aft onto a dark floor. The fan is the one surface here that is
+       machinery rather than skin, so it is the one place the ship's panelling is switched
+       off — see FanAlloy above and SPEC.md, Machinery carries no panelling.
+
+       Inner ring first, so each band grows along the step and faces forward. */
     const dr = duct[0];
     const C = (r, z = -0.400) => inscribe(dr, r, z);
-    loft(ik, [C(0.088), dr], { mat: MAT.DARK });            // the duct's rear plate, round opening
-    loft(ik, [C(0.030), C(0.088)], { mat: MAT.MET });       // the fan face
-    loft(ik, [C(0.024), C(0.030)], { mat: MAT.DARK });      // the ring around the hub
-    loft(ik, [C(0.017, -0.420), C(0.024)], { mat: MAT.MET }); // the hub's wall
-    /* The hub's front disc. capFan winds a counter-clockwise ring to face aft, so the
-       loop is walked backwards here to face forward. */
-    const hF = C(0.017, -0.420), hub = [];
-    for (let k = hF.length - 1; k >= 0; k--) hub.push(ik.v(hF[k].x, hF[k].y, hF[k].z));
-    capFan(ik, hF, hub, { mat: MAT.MET });
+    /* The fan's centre and point count. Minted from the duct's rear ring rather than from
+       the mouth's constants, so the fan stays concentric with the duct if either moves. */
+    let fcx = 0, fcy = 0;
+    for (const p of dr) { fcx += p.x; fcy += p.y; }
+    fcx /= dr.length; fcy /= dr.length;
+    const ring = (r, z) => {
+      const out = [];
+      for (let k = 0; k < N; k++) {
+        const th = (k / N) * Math.PI * 2;
+        out.push(new THREE.Vector3(fcx + Math.cos(th) * r, fcy + Math.sin(th) * r, z));
+      }
+      return out;
+    };
+    /* capFan winds a counter-clockwise ring to face aft, so anything that has to be seen
+       from the front is walked backwards first. */
+    const capForward = (spec, loop, mat) => {
+      const rev = loop.slice().reverse();
+      capFan(spec, rev, rev.map(p => spec.v(p.x, p.y, p.z)), { mat });
+    };
+
+    // The duct's rear plate: everything outside the fan's opening, closed. 0.096 is the
+    // rear ring's inscribed radius, so this is the widest the fan can be and still sit
+    // inside the duct rather than across its corners.
+    loft(ik, [C(0.096), dr], { mat: MAT.DARK });
+
+    /* The cavity: a throat narrowing aft from the duct's rear ring onto a dark floor, so
+       the space behind the blades reads as depth rather than as an opening into the
+       nacelle's inside. It is lofted aft-to-forward like the duct, and that is not a
+       preference. A cavity wall has to face inboard and forward to be seen from the mouth,
+       and the two rules above only give that for a ring that grows as it moves forward —
+       so the throat is built from its small aft end to its wide forward end. Built the
+       other way round its wall faces away and is simply culled, leaving the floor as the
+       only thing visible behind the fan. */
+    loft(ik, [C(0.076, -0.330), C(0.096, -0.400)], { mat: MAT.DARK });
+    capForward(ik, C(0.076, -0.330), MAT.DARK);            // the cavity's floor
+
+    /* The spinner. An ogive standing forward off the fan, lofted tip-first because a
+       proud surface runs forward-to-aft. Its tip is floored at 0.005 rather than run to a
+       point: zero-area triangles at a knife edge are dropped by the renderer and the eye
+       reads the result as a hole. The base is a third of the blade tip's radius, which is
+       where a real hub sits — the first pass made it nearly half and the fan read as a
+       bullet in a hole rather than as a fan behind a spinner. */
+    /* The base carries a short collar running aft of the blades. Without it the blade
+       roots cross the spinner's base rim and the silhouette comes out sawtoothed: the
+       roots are built at a radius the rim does not reach, so twenty-six of them poke
+       through it. The collar puts the rim behind them, so they grow out of the spinner's
+       flank instead of meeting it at a seam. */
+    const Z_FAN = -0.500;
+    const spRings = [[0.005, Z_FAN - 0.052], [0.010, Z_FAN - 0.040], [0.017, Z_FAN - 0.026],
+                     [0.025, Z_FAN - 0.011], [0.032, Z_FAN + 0.002], [0.036, Z_FAN + 0.022]]
+      .map(([r, z]) => ring(r, z));
+    loft(ik, spRings, { mat: MAT.FAN, capEnd: { mat: MAT.FAN } });
+    capForward(ik, spRings[0], MAT.FAN);                   // the spinner's nose
+
+    /* The blades, in their own spec. Each one is a closed solid, so orientOutward can
+       settle its winding from the signed volume instead of by hand — worth more here than
+       anywhere else in the assembly, because a blade's rings are cross-sections
+       perpendicular to the radius and neither loft rule above was derived for that shape.
+       Every blade is built the same way, so they all come out with the same winding and
+       one flip decision covers the ring. */
+    const bl = new Spec();
+    const NBLADE = 26, R_ROOT = 0.026, R_TIP = 0.088;
+    const PITCH = (Math.PI * 2) / NBLADE;
+    /* STAGGER is the angle the blade's chord sits at to the plane of rotation, and it is
+       the one number that decides whether this reads as a fan. A chord lying in that plane
+       has its normal along the axis, so from the front every blade is a broad lit face; a
+       chord standing out of it has its normal tangential, so from the front every blade is
+       a thin line and twenty-six of them read as a whirlpool of edges rather than as a fan.
+       The first version of this put the axial rise well above the tangential run and got
+       exactly that. At 41 degrees the chord is mostly tangential, so the faces are seen,
+       and the tangential run still fits inside the blade pitch, so adjacent blades do not
+       intersect. */
+    const STAGGER = 0.60, SWEEP = 0.20, THICK = 0.0024;
+    /* FILL is how much of the blade pitch the chord covers. At 1.0 the twenty-six blades
+       touch tip to root and the fan closes into a solid disc with slits in it, which is
+       the flat fan face this replaced wearing a different coat; the diagnostic that proved
+       the geometry whole showed exactly that. At 0.72 there is a gap between every blade,
+       so the cavity reads through and each one is individually legible. */
+    const FILL = 0.72;
+    for (let k = 0; k < NBLADE; k++) {
+      const a0 = k * PITCH;
+      const rings = [];
+      for (let s = 0; s <= 5; s++) {
+        const f = s / 5, r = R_ROOT + (R_TIP - R_ROOT) * f;
+        /* Stagger eases off toward the tip while the chord widens with it, so the blade
+           is swept at the root and close to flat-sided at the tip. That taper is the whole
+           difference between a fan and a set of paddles: it is what makes the blade look
+           like it is doing work rather than like it is pinned on. */
+        const a = a0 + SWEEP * Math.pow(1 - f, 1.35);
+        /* The chord scales with the radius so the gap between blades stays a constant
+           fraction of the pitch all the way out, with a floor at the root where the
+           circumference is too small to carry one. */
+        const c = Math.max(0.0062, FILL * PITCH * r / Math.cos(STAGGER));
+        const hw = (c * Math.cos(STAGGER)) / (2 * r);   // tangential half-extent, in radians
+        const cam = (c * Math.sin(STAGGER)) / 2;        // axial half-extent
+        /* Four corners per station: the chord's two ends, on each face of the plate. The
+           chord running from one end low to the other high is what pitches the blade, and
+           the thickness is what stops it reading as a line once the camera rolls off axis.
+           The root is buried inside the spinner's base radius on purpose, so the blades
+           grow out of it instead of meeting it at a seam. */
+        const row = [];
+        for (const [da, dz] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+          const th = a + da * hw;
+          row.push({ x: fcx + Math.cos(th) * r, y: fcy + Math.sin(th) * r,
+                     z: Z_FAN + cam * da + dz * THICK });
+        }
+        rings.push(row);
+      }
+      loft(bl, rings, { mat: MAT.FAN, capStart: { mat: MAT.FAN }, capEnd: { mat: MAT.FAN } });
+    }
+    orientOutward(bl);
 
     /* The mirror. Negating x turns every normal inwards on its own, so the winding goes
-       with it — the same swap orientOutward makes, applied to the whole spec at once.
-       After this the port intake is the starboard one's exact mirror, normals included. */
-    if (side < 0) {
-      for (let i = 0; i < ik.pos.length; i += 3) ik.pos[i] = -ik.pos[i];
-      for (let t = 0; t < ik.idx.length; t += 3) {
-        const b = ik.idx[t + 1]; ik.idx[t + 1] = ik.idx[t + 2]; ik.idx[t + 2] = b;
+       with it — the same swap orientOutward makes, applied to a whole spec at once.
+       After this the port intake is the starboard one's exact mirror, normals included.
+       Shared by the intake and the blades so the two cannot drift apart. */
+    const mirrorOnce = spec => {
+      for (let i = 0; i < spec.pos.length; i += 3) spec.pos[i] = -spec.pos[i];
+      for (let t = 0; t < spec.idx.length; t += 3) {
+        const b = spec.idx[t + 1]; spec.idx[t + 1] = spec.idx[t + 2]; spec.idx[t + 2] = b;
       }
-    }
+    };
+    if (side < 0) { mirrorOnce(ik); mirrorOnce(bl); }
 
     addMesh(g, ik, nm + '_Intake', { solid: false, geom: { crease: 40 } });
+    addMesh(g, bl, nm + '_FanBlades', { solid: false, geom: { crease: 40 } });
   }
 
   // dorsal intake slot: metal rim with a dark mouth, readable from above
