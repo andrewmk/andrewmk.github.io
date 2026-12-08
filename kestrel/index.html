@@ -415,7 +415,9 @@ $('sheetSlot').appendChild(makeCard(SHEET));
 for (const s of SHOTS) $('shotSlot').appendChild(makeCard(s));
 
 /* ------------------------------------------------------------ header chips -- */
-const FALLBACK_STATS = { triangles: 59950, materials: 7, parts: 14 };
+// Only shown if the iframe fails to boot. Kept in step with the live numbers so a
+// failed load does not advertise a ship that does not exist.
+const FALLBACK_STATS = { triangles: 61302, materials: 17, parts: 14 };
 function renderChips(st) {
   $('chips').innerHTML =
     '<span class="chip"><b>' + st.triangles.toLocaleString() + '</b> tris</span>' +

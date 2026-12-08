@@ -22,10 +22,133 @@ sheet, fine grain the studio lights pick up once they rake across, oil running a
 along Z, broad blotchy oil staining aft of the machinery bays, damp grime held in recesses, and heat bloom
 around the nozzle axes. Effects sample a ship-space `aShip` vertex attribute rather than object space, so
 weathering stays put on a part that animates and lines up continuously across part boundaries.
-**Budget.** 59,950 triangles; 7 PBR materials — HullCeramic, UndersideSlate, MarkingAmber, MachinedAlloy,
-PaintedFastener, CanopyGlass, ExhaustGlow (additive emissive). Markings are material zones plus decal
-patches: no text, logos or real-world insignia. Choices noted: flaps exist as extra named parts, and the
-guns are nose-flanking pods rather than underwing so they stay visible from directly overhead.
+**Budget.** 62,226 triangles; 17 materials — the seven original PBR slots (HullCeramic,
+UndersideSlate, MarkingAmber, MachinedAlloy, PaintedFastener, CanopyGlass, ExhaustGlow), eight
+stencil slots (one per sticker image) and two navigation-lens slots. Markings are material zones
+plus decal patches.
+
+**Navigation lights.** Red to port, green to starboard, flashing on one shared circuit so the pair
+strikes together — which way round they go is the convention, not a palette choice, and it is the
+one marking here that would be actively *wrong* if swapped, because the coloured pair is how a pilot
+reads another aircraft's aspect. Each is a real fixture rather than a coloured dot: a housing bedded
+into the skin, a rolled bezel, and a faceted lens whose axis leans outboard of the surface normal,
+read off the wing parametrization rather than assumed, since the tip carries dihedral and camber and
+a fixture laid out along world Y would bed into one wing and float over the other.
+
+The blink is a **xenon envelope, not a sine**: near-vertical attack, brief plateau, then exponential
+decay as the tube empties, then darkness. That asymmetry is most of what makes it read as a strobe
+rather than a pulsing bulb. The period is 1.0 s — about 60 flashes per minute, inside the range real
+equipment runs at, and a divisor of the 2 s idle loop so the ship still closes on itself.
+`NAV_FLOOR` is deliberately not a dim strobe; it is the **lens**. An unlit position light is still a
+piece of dark coloured glass, so without a floor the lamp would blink between "very bright" and "a
+hole in the wing". Each lamp also carries a PointLight so the flash actually washes the tip and
+leading edge in its own colour, which is what sells it as a light rather than as bright paint; the
+two lamps take the same spanwise vertex bend as the skin they sit on, or they would drift off the
+tip as the wing loaded up in a bank.
+
+**Two bugs the lights exposed, both found by measurement rather than by eye.**
+(i) Tracking the tip surfaced that the "seamless" 2 s idle loop was **not** seamless: the wing-gust
+harmonics were 1.7 and 3.1, and a harmonic that is not an integer does not complete a whole number
+of cycles per loop, so the wing sat in a slightly different place at t=0 than at t=2. The flex is
+only a hundredth of a ship unit, which is why nobody had seen it; on a PointLight it became visible.
+Now 2 and 3, and the seam measures exactly zero across 1,625 sampled values.
+(ii) The lamps were updated *before* `uFlex` was assigned in the same frame, so the wash lagged the
+fixture it came from by a frame — invisible at rest, wrong on a wing that moves every frame. The
+block now runs after the flex is set. A related trap: capturing each lamp's rest height lazily on
+first `applyPose` made the result depend on which frame ran first, so it is captured at build time
+instead.
+
+One accepted limitation: nothing in the scene casts shadows, so the tip lamps bleed faintly onto the
+wing underside. It is only reachable by dragging the camera below the ship — all seven preset
+framings sit above the horizon — and shortening the light range does not help, because the leak is
+transmission through a thin wing rather than long spill. Shadow maps would cost more than it is worth.
+Choices noted: flaps exist as extra named parts, and the guns are nose-flanking pods rather
+than underwing so they stay visible from directly overhead.
+
+**Texture pass.** The brief changed from "no assets" to "use textures, however many": rivets,
+panel lines, smoke and oil staining, and stencilled placards, for the look of more greebles
+without more geometry. Every map is sampled **triplanar from the existing `aShip` ship-space
+attribute**, so none of it needed UVs, stays put on a part that animates, and lines up
+continuously across part boundaries exactly as the procedural grime already did. Two sources,
+split by what each is actually good at. Downloaded **CC0 maps from ambientCG** (PaintedMetal002,
+Metal046B, Metal021, PaintedMetal006) carry irregular organic staining — scratches, grime,
+dust, corrosion — which procedural noise does badly. Structure is **authored in
+`tools/tex/gen_skin.py`** instead: a seamless 1024 px height and roughness set of panel seams
+and rivet rows at constant pitch, because the downloaded plate maps could not supply a layout
+that reads as aircraft panelling.
+
+**Three things the textures taught, each found by rendering rather than by reading.**
+(1) *Albedo is the wrong channel.* Multiplying colour by the grime, dust and scratch maps at
+first produced camouflage, not weathering; the terms now sit at a fraction of their original
+strength and the maps carry **roughness and relief** instead, which is what actually kills a
+uniform plastic sheen. (2) *Bump does not survive triplanar sampling.* Perturbing the shading
+normal from the height field's screen-space gradient — the three.js bumpMap approach — covered
+the hull in speckle, because the triplanar blend weights shift as the dominant projection
+changes, so the gradient swings wildly over geometrically flat surfaces. Relief is therefore
+read from the height **value**: seams darkened, rivet crowns lifted. Stable, because it depends
+only on what is under the pixel. (3) *Per-panel value break is not the same as noise.*
+Continuous noise shades a panel but never makes two adjacent panels differ; a quantised
+low-frequency field gives the blocky per-panel tone change a real airframe has from respraying
+and part replacement.
+
+**Markings are paint, not hardware.** Every orange marking on the ship is now either a material
+zone or a conformal decal patch offset a few thousandths off the skin — there is no raised marking
+geometry left anywhere. The last two holdouts were plates stood on the winglet and the engine-shoulder
+fin, and converting them exposed a real bug that predated them: `decal()` with `solid: false` skips
+`orientOutward`, and the accent material is single-sided, so *every* solid accent decal — the wing
+chevrons and tip band included — was being back-face culled and had been invisible all along. The codebase
+had already hit this for stencils and fixed it with `DoubleSide`; the same fix applied to the solid accent
+slot brought the whole marking set back.
+
+**Fins have sections, not slab edges.** The winglets and all four tail fins were extruded outlines with
+constant thickness, so the leading edge was as blunt as the middle of the blade and the trailing edge was
+a square cut. `finPlate` now takes a `section` flag and builds an airfoil instead: thickness follows a
+NACA-style polynomial, normalised so the peak stays at the plate's full depth, thinning to 13% at the
+leading edge and 4% at the trailing one. Both ends are floored rather than allowed to close, because a
+true knife edge produces zero-area triangles the renderer drops and the eye reads as a gap.
+
+The interesting part was not the airfoil but *where along the chord each outline point sits*. The corners
+of these outlines are far too sparse to carry a curve — a winglet has four points and all four are either
+a leading or a trailing corner — and reading chord position off the geometry failed twice. Normalising raw
+Z breaks on sweep, since the winglet's leading edge runs 29% of chord from root to tip and would hand the
+whole leading edge nearly full thickness. Scanning each point's own height for the two edges sounds better
+and still fails: it cannot see behind a root edge that is itself sloping, so on the dorsal fin every point
+along the root chord lands on the scan's own lower bound and returns t=0, which just moves the blunt edge
+to the root. What works is reading the chord position off the outline's **winding**, which every caller in
+the file already writes the same way round — corner 0 leading at the root, corner 1 trailing at the root,
+then up the trailing edge, across the tip and back down the leading edge. The winding has no such
+degeneracy: a side is either an edge or a chord, and it says so by where it sits in the list.
+
+Sectioning the fins broke their markings, which is how the shared `sectionSurf()` helper came about. A mark
+laid on a constant-thickness plate can be a flat patch, but a mark on a sectioned fin has to follow the
+surface or it floats off the thin parts and buries in the deep ones — the old winglet plate sat just
+forward of the trailing edge, precisely where the section is thinnest, which is why it read as a block
+hovering beside the fin. Three fins now carry marks, so the face transform is computed once from the same
+outline and options the plate was built from rather than re-derived inline each time; the first two
+callers had each copied it, and one had already drifted to a half-thickness that only agreed by luck.
+
+**Stencils.** Eight decals — NO STEP, DANGER, CAUTION, hazard chevrons, airframe serial,
+walkway arrow, rescue hoist point, panel ID — drawn by `tools/tex/gen_decals.py` with Arial
+Narrow Bold and then eroded, because legible text is not something a grime texture can contain.
+The first erosion pass was too strong and "NO STEP" read as "NO ST"; a stencil you cannot read
+is damage, not weathering, so the ink is now kept near-opaque and knocked back with fine
+pinholes plus edge-weighted flaking. Stencils are the one thing on the ship with real UVs:
+`Spec` gained a `uv` channel and `stencil()` records the patch's parametric coordinates, so a
+texture can be laid over a conformal patch. Two placement bugs worth naming: the port wing is
+built by mirroring the starboard parametrization, which reverses surface handedness and read the
+text backwards on one wing until U was flipped for that side; and the walkway arrow pointed
+across the spine until its two parametrization arguments were swapped to rotate the decal a
+quarter turn. Patch aspect is matched to the source image, or the letters squash.
+
+**file:// needs a server.** Chrome will not upload a `file://` image into a WebGL texture — it
+is blocked as cross-origin — so double-clicking the HTML requested twenty-odd maps, failed every
+one, and spammed CORS errors while the hull quietly rendered bare. The texture layer is now
+switched off up front on `file:` rather than failing per map, so the page still loads and still
+reads as a ship (61,302 tris, zero console errors) instead of half-working. Over
+http it is 62,226 tris. Textures total 6.5 MB across 42 files; provenance and
+licences are in `textures/SOURCES.md`, including the five downloaded sets that were inspected,
+rejected for looking synthetic, and deleted.
+
 **Parts (14).** Body, Canopy, Wing_L, Wing_R, Aileron_L, Aileron_R, Flap_L, Flap_R, Engine_L, Engine_R,
 Exhaust_L, Exhaust_R, Gun_L, Gun_R. Pivots: CG for Body, front hinge for Canopy, root leading edge for the
 wings, hinge axes for ailerons/flaps, intake lip for the engines, nozzle exit for the exhausts, pylon root

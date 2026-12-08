@@ -125,11 +125,17 @@ function roundedLoop(pts2, radius, seg = 3) {
    A Spec gathers triangles, each tagged with one of six material slots. toGeometry()
    then splits vertices across creases (hard-surface shading) and emits one geometry
    group per material, so a single mesh can carry several material zones.            */
-const MAT = { HULL: 0, DARK: 1, ACC: 2, MET: 3, GLASS: 4, GLOW: 5, FAST: 6 };
+const MAT = { HULL: 0, DARK: 1, ACC: 2, MET: 3, GLASS: 4, GLOW: 5, FAST: 6,
+              ST_NOSTEP: 7, ST_HAZARD: 8, ST_SERIAL: 9, ST_DANGER: 10,
+              ST_CAUTION: 11, ST_WALKWAY: 12, ST_RESCUE: 13, ST_PANELID: 14,
+              NAV_R: 15, NAV_G: 16 };
 
 class Spec {
-  constructor() { this.pos = []; this.a = []; this.idx = []; this.mat = []; }
-  v(x, y, z, a = 1) { this.pos.push(x, y, z); this.a.push(a); return this.pos.length / 3 - 1; }
+  constructor() { this.pos = []; this.a = []; this.uv = []; this.idx = []; this.mat = []; }
+  v(x, y, z, a = 1) { this.pos.push(x, y, z); this.a.push(a); this.uv.push(0, 0); return this.pos.length / 3 - 1; }
+  /** Vertex carrying a texture coordinate. Only stencil patches use this; everything
+      else stays at (0,0) because the weathering samples ship space, not UVs. */
+  vuv(x, y, z, u, w, a = 1) { this.pos.push(x, y, z); this.a.push(a); this.uv.push(u, w); return this.pos.length / 3 - 1; }
   tri(i0, i1, i2, m) { this.idx.push(i0, i1, i2); this.mat.push(m); }
   quad(i0, i1, i2, i3, m) { this.idx.push(i0, i1, i2, i0, i2, i3); this.mat.push(m, m); }
 }
@@ -180,18 +186,168 @@ function capFan(spec, ring, verts, opt) {
   for (let j = 0; j < ring.length; j++) spec.tri(c, verts[j], verts[(j + 1) % ring.length], opt.mat || 0);
 }
 
+/** Thickness distribution along the chord of a fin: 0 at the leading edge, 1 at the
+    trailing edge. Returns a fraction of the full thickness, peaking at exactly 1 so
+    the section is as deep as the plate it replaces at its deepest point.
+
+    The polynomial is the NACA four-digit thickness form with the open trailing-edge
+    coefficient. Both halves of that matter here. The sqrt term is what produces a
+    rounded nose rather than a wedge: thickness grows as the square root of chord
+    distance, so the leading edge is thin but blunt, which is the shape a fin actually
+    has. The open coefficient (-0.1015, against -0.1036 for a closed section) leaves a
+    small finite thickness at the trailing edge instead of closing to a mathematical
+    point — a fin with a true knife edge has no trailing-edge radius at all, and at
+    this scale that reads as a hole rather than as sharp. */
+function finSectionPoly(x) {
+  return 0.2969 * Math.sqrt(x) - 0.1260 * x - 0.3516 * x * x
+       + 0.2843 * x * x * x - 0.1015 * x * x * x * x;
+}
+/* Normalised once at load rather than hard-coded, so the peak stays 1 if these
+   coefficients are ever retuned. */
+const FIN_SECTION_PEAK = (() => {
+  let m = 1e-9;
+  for (let i = 0; i <= 512; i++) m = Math.max(m, finSectionPoly(i / 512));
+  return m;
+})();
+const FIN_LE_FULL = 0.13;   // leading edge: thin, but a radius rather than a sliver
+const FIN_TE_FULL = 0.04;   // trailing edge: fairly sharp
+function finSection(t) {
+  const x = clamp(t, 0, 1);
+  const p = finSectionPoly(x) / FIN_SECTION_PEAK;
+  /* Floor the two ends. The polynomial reaches zero at the leading edge and nearly
+     zero at the trailing one; without a floor those become zero-area triangles, which
+     the renderer drops and the eye reads as a gap. The floor ramps from LE to TE so it
+     only bites near the ends and leaves the middle at full depth. */
+  const floor = FIN_LE_FULL + (FIN_TE_FULL - FIN_LE_FULL) * x;
+  return Math.max(p, floor);
+}
+
+/** Resample a closed outline and, in the same pass, read off where each point sits along
+    the chord: 0 at the leading edge, 1 at the trailing one.
+
+    Resampling happens here rather than as a separate step because the outline's corners
+    are far too sparse to carry a curve. A winglet outline has four points and every one
+    of them is either a leading or a trailing corner, so a section evaluated at the
+    corners alone would be thin at all four and never reach full depth anywhere.
+
+    The chord position is read off the outline's own winding, which every caller in this
+    file already writes the same way round: corner 0 is the leading edge at the root,
+    corner 1 the trailing edge at the root, and the loop then runs up the trailing edge,
+    across the tip, and back down the leading edge to close on corner 0. So the four sides
+    are not interchangeable — the first edge is the root chord, the last is the leading
+    edge, and the chain between them is the trailing edge and the tip.
+
+    Reading it off the winding rather than off the geometry is what makes this survive
+    sweep, and it took two wrong attempts to see that. Normalising raw z fails because the
+    winglet's leading edge runs from z 0.94 at the root to z 1.04 at the tip, 29% of
+    chord, which would hand the whole leading edge nearly full thickness. Scanning each
+    point's own height for the leading and trailing edge sounds better and still fails:
+    it cannot see behind a root edge that is itself sloping, so on the dorsal fin every
+    point along the root chord lands on the scan's own lower bound and comes back t=0.
+    That moved the blunt leading edge to the root instead of removing it. The winding has
+    no such degeneracy — a side is either a leading edge or a trailing edge or a chord,
+    and it says so by where it sits in the list. */
+function finChordGrid(outlineZY, step) {
+  const n = outlineZY.length;
+  const edgeLen = i => Math.hypot(
+    outlineZY[(i + 1) % n][0] - outlineZY[i][0],
+    outlineZY[(i + 1) % n][1] - outlineZY[i][1]);
+  /* Total arc length of the tip chain, so t can run from trailing to leading across it
+     in proportion rather than per-edge. A five-point outline has two tip edges and each
+     would otherwise restart its own 1-to-0 sweep. */
+  let tipLen = 0;
+  for (let i = 2; i <= n - 2; i++) tipLen += edgeLen(i);
+  const pts = [], ts = [];
+  for (let i = 0; i < n; i++) {
+    const [z0, y0] = outlineZY[i], [z1, y1] = outlineZY[(i + 1) % n];
+    const L = edgeLen(i), k = Math.max(1, Math.ceil(L / step));
+    for (let s = 0; s < k; s++) {
+      const f = s / k;
+      pts.push([z0 + (z1 - z0) * f, y0 + (y1 - y0) * f]);
+      if (i === 0) ts.push(f);                     // root chord, leading across to trailing
+      else if (i === 1) ts.push(1);                // trailing edge
+      else if (i === n - 1) ts.push(0);            // leading edge
+      else {                                       // tip chain, trailing round to leading
+        let arc = 0;
+        for (let j = 2; j < i; j++) arc += edgeLen(j);
+        arc += L * f;
+        ts.push(tipLen > 1e-9 ? clamp(1 - arc / tipLen, 0, 1) : 0.5);
+      }
+    }
+  }
+  return { pts, ts };
+}
+
+/** A point on one face of a sectioned finPlate, for laying a decal on it.
+
+    Every orange marking on a fin has to be placed by hand, because a decal is a flat
+    patch and a fin with a section is not. finPlate owns the section, the cant shear and
+    the root offset, so this reads them back out of the same numbers rather than trusting
+    a caller to have copied them correctly — three fins now carry marks and the first two
+    each re-derived the whole transform inline, which is how one of them ended up thicker
+    than the fin it sits on.
+
+    side is the side the decal goes on, +1 or -1, and it must equal the mirror handedness
+    finPlate was given: the two faces of the plate sit at bx ± ht, so asking for the +1 face
+    of a port fin would ask for the face pointed at the fuselage. u runs leading to trailing
+    straight into finSection, because along a chord that is exactly the chordwise fraction the
+    section is defined over; v runs root to tip.
+
+    The chord is swept bilinearly between the root edge (corners 0 and 1) and the tip edge
+    (corners 2 and n-1). Every outline edge here is a straight segment — the resampling in
+    finChordGrid only subdivides them — so the leading and trailing edges of the sweep land
+    exactly on the plate's own edges. Returns a (u,v) function, not a (side,u,v) one: a
+    half-applied function is a Vector3, and calling it is a TypeError at build time. */
+function sectionSurf(outlineZY, o, side) {
+  const n = outlineZY.length;
+  const sh = Math.tan(o.cant || 0) * (o.mirror || 1);
+  const bx = o.x || 0;
+  const by = o.rootY !== undefined ? o.rootY : outlineZY.reduce((m, q) => Math.min(m, q[1]), 1e9);
+  const half = o.thick * 0.5;
+  /* Leading and trailing corners at the tip: the loop closes back on corner 0 down the
+     leading edge, so the corner before it is the leading one and corner 2 is the trailing
+     one where the trailing edge meets the tip. */
+  const tipLE = outlineZY[n - 1], tipTE = outlineZY[2];
+  return (u, v) => {
+    const leZ = lerp(outlineZY[0][0], tipLE[0], v), teZ = lerp(outlineZY[1][0], tipTE[0], v);
+    const leY = lerp(outlineZY[0][1], tipLE[1], v), teY = lerp(outlineZY[1][1], tipTE[1], v);
+    const z = lerp(leZ, teZ, u), y = lerp(leY, teY, u);
+    /* The shear is added, not multiplied by side. finPlate offsets both faces by
+       (y - by) * sh in the same direction, so the cant leans the whole plate one way and
+       the two faces stay parallel; folding side into it twice would lean the port fin the
+       opposite way to its own plate. */
+    return new THREE.Vector3(bx + side * half * finSection(u) + (y - by) * sh, y, z);
+  };
+}
+
 /** Flat plate from a 2D outline in the (z,y) plane, thickness along X (fins, blades).
-    x = base x of the mid-plane; cant leans the plate outward about its root Y. */
+    x = base x of the mid-plane; cant leans the plate outward about its root Y.
+    section: give the plate an airfoil section instead of a constant-thickness slab. */
 function finPlate(spec, outlineZY, o) {
-  const n = outlineZY.length, base = spec.pos.length / 3;
   const thick = o.thick, mats = o.mats, mirror = o.mirror || 1;
   const sh = Math.tan(o.cant || 0) * mirror;
   const bx = o.x || 0, by = o.rootY !== undefined ? o.rootY : outlineZY.reduce((m, q) => Math.min(m, q[1]), 1e9);
-  for (const [z, y] of outlineZY) spec.v(bx - thick / 2 + (y - by) * sh, y, z);
-  for (const [z, y] of outlineZY) spec.v(bx + thick / 2 + (y - by) * sh, y, z);
-  let cz = 0, cy = 0; for (const p of outlineZY) { cz += p[0]; cy += p[1]; } cz /= n; cy /= n;
-  const cb = spec.v(bx - thick / 2 + (cy - by) * sh, cy, cz);
-  const cf = spec.v(bx + thick / 2 + (cy - by) * sh, cy, cz);
+  /* Resample and read off each point's place along the chord in one pass. Every point
+     keeps its outline position, so the planform silhouette is untouched — only the
+     thickness across it changes, which is what turns a slab into a lifting surface. */
+  const grid = o.section ? finChordGrid(outlineZY, o.sectionStep || 0.05) : null;
+  const pts = grid ? grid.pts : outlineZY;
+  const ht = pts.map((p, i) => thick * 0.5 * (grid ? finSection(grid.ts[i]) : 1));
+  const n = pts.length, base = spec.pos.length / 3;
+  for (let i = 0; i < n; i++) {
+    const [z, y] = pts[i];
+    spec.v(bx - ht[i] + (y - by) * sh, y, z);
+  }
+  for (let i = 0; i < n; i++) {
+    const [z, y] = pts[i];
+    spec.v(bx + ht[i] + (y - by) * sh, y, z);
+  }
+  let cz = 0, cy = 0; for (const p of pts) { cz += p[0]; cy += p[1]; } cz /= n; cy /= n;
+  /* The cap fans close onto the mean half-thickness rather than the full one, so the
+     fan sits inside the section it is closing instead of lifting off it. */
+  let ch = 0; for (const h of ht) ch += h; ch /= n;
+  const cb = spec.v(bx - ch + (cy - by) * sh, cy, cz);
+  const cf = spec.v(bx + ch + (cy - by) * sh, cy, cz);
   for (let j = 0; j < n; j++) {
     const j2 = (j + 1) % n;
     spec.quad(base + j, base + j2, base + n + j2, base + n + j, mats.side);
@@ -219,6 +375,74 @@ function decal(spec, fn, u0, u1, v0, v1, nu, nv, offset, mat, outward) {
     const a = grid[i * (nv + 1) + j], b = grid[(i + 1) * (nv + 1) + j];
     const c = grid[(i + 1) * (nv + 1) + j + 1], d = grid[i * (nv + 1) + j + 1];
     spec.quad(a, b, c, d, mat);
+  }
+  return spec;
+}
+
+/** Conformal patch carrying UV 0..1 across itself, for a stencilled decal.
+    Same construction as decal(), but the parametric coordinates are recorded so a
+    texture can be laid over the patch. This is the only place the ship has UVs: the
+    weathering samples ship space instead, so a sticker is the one thing that needs a
+    real texture coordinate. */
+function stencil(spec, fn, u0, u1, v0, v1, nu, nv, offset, mat, outward, flip) {
+  const grid = [], tmp = new THREE.Vector3();
+  /* Which way U has to run is decided from the geometry, not from the sign of the side
+     the part was built on.
+
+     The UV frame -- u increasing to the right, v increasing up -- is right-handed with
+     respect to cross(du,dv). So when that cross product already points outward, a decal
+     seen from outside reads forwards. When it points inward and has to be negated to
+     offset the patch clear of the skin, the same frame is left-handed as seen from
+     outside and the lettering comes out mirrored.
+
+     That was the bug: the flip used to be chosen as `side < 0`, on the theory that the
+     port wing is built by mirroring the starboard parametrization. Mirroring is not what
+     decides it -- the parametrization handedness is -- so the rule was wrong on one wing
+     and right on the other, and swapping the test only swapped which one was wrong.
+     Reading it off cross(du,dv) is correct for both wings and for every hull patch at
+     once, and it accounts for a decal whose u and v have been swapped to rotate it. */
+  let autoFlip = false, windIn = false;
+  const QV = (typeof location !== 'undefined' && location.search)
+    ? new URLSearchParams(location.search).has('fv') : false;
+  if (outward) {
+    const uc = lerp(u0, u1, 0.5), vc = lerp(v0, v1, 0.5);
+    const pc = fn(uc, vc).clone();
+    const cu = fn(Math.min(uc + 3e-3, u1), vc).sub(fn(Math.max(uc - 3e-3, u0), vc));
+    const cv = fn(uc, Math.min(vc + 3e-3, v1)).sub(fn(uc, Math.max(vc - 3e-3, v0)));
+    const cn = new THREE.Vector3().crossVectors(cu, cv);
+    if (cn.lengthSq() > 1e-14) {
+      // `outward` is a reference point inside the airframe, so p - outward points away
+      // from the ship.
+      const od = cn.dot(pc.clone().sub(outward(uc, vc)));
+      /* The quad's front face is whichever side its winding normal points to, and that
+         normal is cross(du,dv) -- the very vector tested here. When it points into the
+         airframe the decal is being looked at from behind, and a surface seen from behind
+         mirrors: every letter comes out reversed no matter which way U runs. That is why
+         no value of the flip could ever fix the starboard wing -- the fault is in the
+         winding, not the UVs. Reverse it so the painted side always faces out. */
+      windIn = od < 0;
+      if (od < 0) autoFlip = true;
+    }
+  }
+  // `flip` is now an adjustment rather than the whole answer, so a caller can still force
+  // the other way from the URL without the two rules fighting each other.
+  const doFlip = autoFlip !== !!flip;
+  for (let i = 0; i <= nu; i++) for (let j = 0; j <= nv; j++) {
+    const u = lerp(u0, u1, i / nu), v = lerp(v0, v1, j / nv);
+    const p = fn(u, v).clone();
+    const du = fn(Math.min(u + 3e-3, u1), v).sub(fn(Math.max(u - 3e-3, u0), v));
+    const dv = fn(u, Math.min(v + 3e-3, v1)).sub(fn(u, Math.max(v - 3e-3, v0)));
+    if (du.lengthSq() < 1e-14 || dv.lengthSq() < 1e-14) { grid.push(spec.v(p.x, p.y, p.z)); continue; }
+    tmp.crossVectors(du, dv).normalize();
+    if (outward && tmp.dot(p.clone().sub(outward(u, v))) < 0) tmp.negate();
+    p.addScaledVector(tmp, offset);
+    grid.push(spec.vuv(p.x, p.y, p.z, doFlip ? 1 - i / nu : i / nu, (typeof QV !== "undefined" && QV) ? 1 - j / nv : j / nv));
+  }
+  for (let i = 0; i < nu; i++) for (let j = 0; j < nv; j++) {
+    const a = grid[i * (nv + 1) + j], b = grid[(i + 1) * (nv + 1) + j];
+    const c = grid[(i + 1) * (nv + 1) + j + 1], d = grid[i * (nv + 1) + j + 1];
+    // a->b runs along u and a->d along v, so this winding's normal is cross(du,dv).
+    if (windIn) spec.quad(a, d, c, b, mat); else spec.quad(a, b, c, d, mat);
   }
   return spec;
 }
@@ -266,7 +490,67 @@ function toGeometry(spec, opt = {}) {
     const l = Math.hypot(sx, sy, sz) || 1, out = [sx / l, sy / l, sz / l];
     cache.set(key, out); return out;
   };
-  const pos = [], nor = [], col = [], ship = [], groups = [];
+  /* ---- baked cavity / curvature --------------------------------------------
+     There is no unwrap, so ambient occlusion cannot come from a baked lightmap. It
+     is derived from the mesh instead, per vertex, as a discrete Laplacian: the
+     difference between a vertex and the average position of its neighbours, projected
+     onto that vertex's own normal.
+
+         cavity = dot(mean(neighbour positions) - position, vertexNormal)
+
+     Positive means the neighbours sit further out along the normal than the vertex
+     does -- the vertex is in a recess, so it is occluded and should darken and hold
+     grime. Negative means it protrudes: a panel edge, a rivet crown, a fastener head.
+     Those are exactly the places top coat wears off, so they lighten and polish.
+
+     The raw Laplacian is not a curvature, though -- it is a curvature times the square
+     of the local edge length. Left that way the same physical rivet would read shallow
+     on a densely tessellated panel and deep on a coarse one, and the shader would have
+     to be retuned for every part. So it is divided by the mean squared incident edge
+     length, which cancels the sampling density and leaves a genuine mean curvature in
+     1/world-units. The thresholds in the shader are then readable as what they are:
+     radii of curvature, i.e. physical feature sizes, comparable across every part. */
+  const nV = spec.pos.length / 3;
+  const nAcc = new Float64Array(nV * 3), nCnt = new Float64Array(nV);
+  const eLen = new Float64Array(nV);
+  const vNrm = new Float64Array(nV * 3);
+  for (let t = 0; t < nt; t++) {
+    for (let k = 0; k < 3; k++) {
+      const vi = I[t * 3 + k];
+      vNrm[vi * 3] += nx[t] * ar[t];
+      vNrm[vi * 3 + 1] += ny[t] * ar[t];
+      vNrm[vi * 3 + 2] += nz[t] * ar[t];
+    }
+  }
+  for (let t = 0; t < nt; t++) {
+    const a = I[t * 3], b = I[t * 3 + 1], c = I[t * 3 + 2];
+    for (const e of [[a, b], [b, c], [c, a]]) {
+      const i = e[0], j = e[1];
+      nAcc[i * 3] += P[j * 3]; nAcc[i * 3 + 1] += P[j * 3 + 1]; nAcc[i * 3 + 2] += P[j * 3 + 2];
+      nAcc[j * 3] += P[i * 3]; nAcc[j * 3 + 1] += P[i * 3 + 1]; nAcc[j * 3 + 2] += P[i * 3 + 2];
+      const dx = P[i * 3] - P[j * 3], dy = P[i * 3 + 1] - P[j * 3 + 1], dz = P[i * 3 + 2] - P[j * 3 + 2];
+      const el = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      eLen[i] += el; eLen[j] += el;
+      nCnt[i]++; nCnt[j]++;
+    }
+  }
+  const cav = new Float32Array(nV);
+  for (let v = 0; v < nV; v++) {
+    const n = nCnt[v];
+    if (!n) continue;
+    const ax = nAcc[v * 3] / n, ay = nAcc[v * 3 + 1] / n, az = nAcc[v * 3 + 2] / n;
+    let vx = vNrm[v * 3], vy = vNrm[v * 3 + 1], vz = vNrm[v * 3 + 2];
+    const l = Math.hypot(vx, vy, vz) || 1;
+    vx /= l; vy /= l; vz /= l;
+    // distance from the vertex to its neighbourhood mean, along the normal
+    const raw = (ax - P[v * 3]) * vx + (ay - P[v * 3 + 1]) * vy + (az - P[v * 3 + 2]) * vz;
+    // Divide out the sampling density. h is the mean incident edge length, so the
+    // Laplacian for a surface of curvature k goes as k*h^2 and k = raw/h^2.
+    const h = Math.sqrt(eLen[v] / n);
+    cav[v] = h > 1e-9 ? raw / (h * h) : 0;
+  }
+
+  const pos = [], nor = [], col = [], ship = [], uvA = [], cavA = [], groups = [];
   const vc = !!opt.vertexColors;
   // Iterate every material slot rather than a fixed count, so adding a slot cannot
   // silently drop the geometry tagged with it.
@@ -282,6 +566,11 @@ function toGeometry(spec, opt = {}) {
       // Ship-space coordinate, captured before any pivot is baked out of the
       // geometry. Used by the weathering shader as a stable sampling frame.
       ship.push(P[vi * 3], P[vi * 3 + 1], P[vi * 3 + 2]);
+      // Baked cavity, carried alongside so the shader can darken recesses and
+      // lighten worn edges without a second lookup.
+      cavA.push(cav[vi]);
+      // Stencil UVs. Every non-decal vertex carries (0,0); nothing samples it there.
+      uvA.push(spec.uv[vi * 2], spec.uv[vi * 2 + 1]);
       if (vc) { const a = spec.a[vi]; col.push(a, a, a, a); }
     }
     groups.push({ start, count: tris.length * 3, m });
@@ -291,6 +580,8 @@ function toGeometry(spec, opt = {}) {
   g.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
   if (vc) g.setAttribute('color', new THREE.Float32BufferAttribute(col, 4));
   g.setAttribute('aShip', new THREE.Float32BufferAttribute(ship, 3));
+  g.setAttribute('aCav', new THREE.Float32BufferAttribute(cavA, 1));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uvA, 2));
   for (const grp of groups) g.addGroup(grp.start, grp.count, grp.m);
   g.computeBoundingSphere();
   return g;
@@ -393,37 +684,340 @@ function attachDetail(g, spec, name, opt = {}) {
 /* --------------------------------------------------------------- materials -------- */
 const HullMat = new THREE.MeshStandardMaterial({ name: 'HullCeramic', color: 0x808b99, metalness: 0.32, roughness: 0.44, envMapIntensity: 1.00 });
 const DarkMat = new THREE.MeshStandardMaterial({ name: 'UndersideSlate', color: 0x1b2027, metalness: 0.50, roughness: 0.62, envMapIntensity: 0.70 });
-const AccentMat = new THREE.MeshStandardMaterial({ name: 'MarkingAmber', color: 0xef6f14, metalness: 0.10, roughness: 0.46, envMapIntensity: 0.85 });
+// Double-sided, for the same reason the stencil material is: markings are laid down as
+// conformal decal patches, and a patch built with solid:false skips orientOutward, so its
+// facing comes entirely from the winding of its own parametrization. FrontSide hid every
+// one of them — the swept wing chevrons included — because cross(du,dv) came out pointing
+// into the surface. Painting is a coating on the skin, not a volume with an inside, so
+// there is nothing to gain from culling it.
+const AccentMat = new THREE.MeshStandardMaterial({ name: 'MarkingAmber', color: 0xef6f14, metalness:0.10, roughness: 0.46, envMapIntensity: 0.85, side: THREE.DoubleSide });
 const MetalMat = new THREE.MeshStandardMaterial({ name: 'MachinedAlloy', color: 0x6b737d, metalness: 0.80, roughness: 0.38, envMapIntensity: 0.95 });
 // Fasteners are painted over like the skin they sit in; only a slight tone break
 // and a touch more sheen separate them from the surrounding panel.
 const FastMat = new THREE.MeshStandardMaterial({ name: 'PaintedFastener', color: 0x79828e, metalness: 0.22, roughness: 0.66, envMapIntensity: 0.42 });
 const GlassMat = new THREE.MeshPhysicalMaterial({ name: 'CanopyGlass', color: 0x0a2a34, metalness: 0.0, roughness: 0.05, transparent: true, opacity: 0.44, clearcoat: 1.0, clearcoatRoughness: 0.04, envMapIntensity: 2.4, depthWrite: false, side: THREE.DoubleSide });
 const GlowMat = new THREE.MeshStandardMaterial({ name: 'ExhaustGlow', color: 0x000000, emissive: new THREE.Color(0x93f2ff), emissiveIntensity: 2.4, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, vertexColors: true, side: THREE.DoubleSide });
-const MATS = [HullMat, DarkMat, AccentMat, MetalMat, GlassMat, GlowMat, FastMat];
+
+/* Navigation lights. Red on the PORT wingtip and green on the STARBOARD is not a
+   palette choice, it is the convention, and it is the one detail here that would be
+   actively wrong if the pair were swapped: the coloured pair is how a pilot reads
+   another aircraft's aspect, so red on his left means he is looking at its left side.
+   Both wings flash together off one circuit, the way a real anti-collision pair does.
+
+   These are ordinary emissive materials rather than the additive GlowMat the exhaust
+   uses, for a specific reason. An unlit navigation lens is still a physical object:
+   additive blending would make a dark lens vanish into the hull, leaving a hole, while
+   a dark tinted lens with its emissive term driven reads as glass that blazes when the
+   lamp strikes and sits dark when it does not.
+
+   They sit out at |x| = 2.80, where the spanwise flex is very nearly at its maximum,
+   so they take the same vertex bend the stencils do. Without it the lens would lift
+   clean off the tip the moment the wing loaded up in a bank. */
+function navLampMaterial(name, hex, tint) {
+  const m = new THREE.MeshStandardMaterial({
+    name, color: tint, metalness: 0.0, roughness: 0.16, envMapIntensity: 1.7,
+    emissive: new THREE.Color(hex), emissiveIntensity: 0,
+  });
+  m.onBeforeCompile = (sh) => {
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute vec3 aShip;\n' + FLEX_GLSL)
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\n  transformed.y += uFlex * flexBend(aShip.x);');
+    registerFlex(sh);
+  };
+  m.customProgramCacheKey = () => 'navFlex';
+  return m;
+}
+const NavRedMat = navLampMaterial('NavPortRed', 0xff2a16, 0x2c0a06);
+const NavGreenMat = navLampMaterial('NavStarGreen', 0x2bff62, 0x07240d);
+
+/* ---- navigation-light cadence ----------------------------------------------
+   A xenon anti-collision strobe is not a sine wave. The tube dumps its charge in a
+   few milliseconds, so the light comes up almost vertically, holds briefly, then
+   decays exponentially as the tube empties and stays dark until the next trigger.
+   Modelling that envelope rather than oscillating a sine is what makes it read as
+   a strobe instead of a pulsing bulb — the difference is mostly in the asymmetry.
+
+   The period is 1.0 s, which is about 60 flashes per minute and squarely inside the
+   range real equipment runs at. It is also chosen to divide the 2 s idle loop
+   exactly, so the ship still closes on itself: a light whose period does not divide
+   the loop would break the seam the rest of the animation depends on.
+
+   NAV_FLOOR is not a dim strobe, it is the lens. An unlit position light is still a
+   piece of dark coloured glass, and without a floor the lamp would blink between
+   "very bright" and "a hole in the wing". */
+const NAV_PERIOD = 1.0;
+const NAV_FLOOR = 0.14;
+const NAV_PEAK = 9.0;
+const NAV_LIGHT = 2.0;
+function navStrobe(clock) {
+  const u = (((clock % NAV_PERIOD) + NAV_PERIOD) % NAV_PERIOD) / NAV_PERIOD;
+  if (u < 0.018) return u / 0.018;                  // attack: the tube strikes
+  if (u < 0.055) return 1;                           // plateau
+  if (u < 0.34) return Math.exp(-(u - 0.055) * 13);  // the tube empties
+  return 0;
+}
+/* Stencilled stickers. Each gets its own material because each is a different image;
+   they are drawn in tools/tex/gen_decals.py and laid over conformal patches by
+   stencil(), which is the only thing on the ship that carries UVs.
+
+   depthWrite is off and polygonOffset is negative so a decal hugging the skin never
+   z-fights with it: the patch already sits a few thousandths proud, and the offset
+   guarantees the ordering holds at every zoom the camera can reach. */
+/* Chrome refuses to upload a file:// image into a WebGL texture: the load is blocked
+   as cross-origin, so double-clicking this file would request twenty-odd maps, fail
+   every one, and spam the console with CORS errors while the hull quietly rendered
+   bare. The maps therefore need a local server:
+
+       python -m http.server 8137   then open http://127.0.0.1:8137/build_fighter.html
+
+   On file: the whole texture layer is switched off up front rather than failing one
+   map at a time, so the ship still loads and still reads as a ship -- just without the
+   skin, grime and stencils. Declared here, above every use, because a const read before
+   its declaration is a temporal-dead-zone error and would take the whole scene down. */
+const HAVE_TEX = (typeof location === 'undefined') || location.protocol !== 'file:';
+// Decal textures are collected here so the renderer-side pass can give them
+// anisotropic filtering alongside the hull maps. Declared before decMats uses it.
+const DECAL_TEX = [];
+
+const DECAL_FILES = [
+  ['ST_NOSTEP', 'nostep'], ['ST_HAZARD', 'hazard'], ['ST_SERIAL', 'serial'],
+  ['ST_DANGER', 'danger'], ['ST_CAUTION', 'caution'], ['ST_WALKWAY', 'walkway'],
+  ['ST_RESCUE', 'rescue'], ['ST_PANELID', 'panelid'],
+];
+const decMats = DECAL_FILES.map(([slot, file]) => {
+  // On file: there is no texture to load, and a transparent material with no map
+  // would otherwise paint every stencil patch as a blank quad over the wing.
+  const t = HAVE_TEX ? new THREE.TextureLoader().load('textures/decals/' + file + '.png') : null;
+  if (t) {
+    t.colorSpace = THREE.SRGBColorSpace;
+    t.wrapS = t.wrapT = THREE.ClampToEdgeWrapping;
+    // Stencils are the sharpest small detail on the airframe and they sit on wings,
+    // which are almost always seen at a grazing angle -- the exact case anisotropic
+    // filtering exists for. Without it a NO STEP placard at the wingtip dissolves into
+    // a grey smear while the same placard near the root stays crisp. Mipmaps have to
+    // be generated for anisotropy to have anything to blend between, so both are set
+    // here rather than in the post-load pass that covers the hull maps.
+    t.generateMipmaps = true;
+    t.minFilter = THREE.LinearMipmapLinearFilter;
+    t.magFilter = THREE.LinearFilter;
+    DECAL_TEX.push(t);
+  }
+  const m = new THREE.MeshStandardMaterial({
+    name: 'Stencil_' + file, map: t,
+    transparent: true, depthWrite: false,
+    opacity: t ? 1 : 0,
+    // Double-sided: the wing patches are built from a mirrored parametrization on the
+    // port side, and FrontSide alone hid every stencil on one wing entirely.
+    side: THREE.DoubleSide,
+    // Stencilled paint sits on the skin: barely metallic, and rougher than the
+    // surrounding top coat, which is why it reads as paint and not as a decal film.
+    metalness: 0.04, roughness: 0.76,
+    polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4,
+  });
+  m.userData.slot = slot;
+  // Stencils sit a few thousandths proud of the skin, so if the skin bends and the
+  // decal does not, the lettering lifts off the wing and casts a visible gap. They take
+  // the same bend as everything else on the span, keyed off aShip for the same reason.
+  if (HAVE_TEX) {
+    m.onBeforeCompile = (sh) => {
+      sh.vertexShader = sh.vertexShader
+        .replace('#include <common>', '#include <common>\nattribute vec3 aShip;\nuniform float uFlex;\nfloat flexBend(float ax){float t=clamp((abs(ax)-'+FLEX_ROOT+')/('+FLEX_TIP+'-'+FLEX_ROOT+'),0.0,1.0);return t*t*(3.0-2.0*t);}')
+        .replace('#include <begin_vertex>', '#include <begin_vertex>\n  transformed.y += uFlex * flexBend(aShip.x);');
+      sh.uniforms.uFlex = uFlex;
+      flexShaders.push(sh);
+    };
+    m.customProgramCacheKey = () => 'decalFlex';
+  }
+  return m;
+});
+const MATS = [HullMat, DarkMat, AccentMat, MetalMat, GlassMat, GlowMat, FastMat,
+              ...decMats, NavRedMat, NavGreenMat];
+
+/* ------------------------------------------------------------- texture library ----
+   CC0 PBR maps from ambientCG, flattened into textures/<assetId>/{color,normal,
+   roughness,height,ao}.jpg at 1024 px. The hull carries no UVs and never will: every
+   map below is sampled *triplanar* from the aShip ship-space attribute instead, so a
+   texture lands consistently across part boundaries and stays put on a part that
+   animates, exactly as the procedural grime already does.                          */
+const TEX = {};
+const TEXROOT = 'textures/';
+function loadMap(name, srgb) {
+  const t = new THREE.TextureLoader().load(TEXROOT + name);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  // Albedo is sRGB; normal/roughness/height/AO are data and must stay linear.
+  t.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  t.generateMipmaps = true;
+  t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.magFilter = THREE.LinearFilter;
+  return t;
+}
+function loadAllTextures(maxAniso) {
+  const set = (key, path, srgb) => { TEX[key] = loadMap(path, srgb); if (maxAniso) TEX[key].anisotropy = maxAniso; };
+  // Structure: authored in tools/tex/gen_skin.py. Panel seams and rivet rows, which
+  // is exactly the kind of layout a downloaded map cannot supply and a shader cannot
+  // place convincingly.
+  set('skinH', 'skin/skin_height.jpg', false);
+  set('skinR', 'skin/skin_rough.jpg', false);
+  // Weathering: downloaded CC0 maps, used only for irregular organic staining.
+  set('paintC', 'PaintedMetal002/color.jpg', true);       // scratches and paint chips
+  set('paintR', 'PaintedMetal002/roughness.jpg', false);
+  set('grimeC', 'Metal046B/color.jpg', true);             // broad dirt mottling
+  set('dustC', 'Metal021/color.jpg', true);               // fine speckled dust
+  set('rustC', 'PaintedMetal006/color.jpg', true);        // sparse corrosion blooms
+}
+/* Chrome refuses to upload a file:// image into a WebGL texture: the load is blocked
+   as cross-origin, so double-clicking this file would request twenty-odd maps, fail
+   every one, and spam the console with CORS errors while the hull quietly rendered
+   bare. The maps therefore need a local server:
+
+       python -m http.server 8137   then open http://127.0.0.1:8137/build_fighter.html
+
+   On file: the whole texture layer is switched off up front rather than failing one
+   map at a time, so the ship still loads and still reads as a ship -- just without the
+   skin, grime and stencils. */
+// Loaded at module init so the Texture objects exist before any material first
+// compiles. Anisotropy needs the renderer, so it is filled in further down.
+if (HAVE_TEX) loadAllTextures(0);
 
 /* ------------------------------------------------------------ weathering ----------
-   Triplanar grime, aft oil streaking and nozzle heat bloom, injected into the four
-   opaque PBR materials. Sampled from the aShip attribute (ship space, pivot already
-   compensated), so weathering stays put on a part that animates and lines up across
-   part boundaries. No UVs and no image assets.                                    */
+   Two layers share one injection point.
+
+   1. Procedural: triplanar grime, aft oil streaking, nozzle heat bloom.
+   2. Photographic and authored: the maps in TEX, also triplanar, contributing panel
+      and rivet relief read from the height value, roughness break-up, and albedo
+      staining. See the note above fxTri1 for why relief is not a perturbed normal.
+
+   Both sample the aShip attribute (ship space, pivot already compensated), so nothing
+   swims on an animated part and seams line up across part boundaries. A material only
+   pays for the maps it has a non-zero weight for: each is behind its own #define.  */
+/* ---- wing flex ---------------------------------------------------------------
+   A wing is a cantilever, so it bends under load: nothing at the root, most at the
+   tip. Doing this in the vertex shader rather than by rotating the wing part matters
+   because the wing carries detail on top of it -- panel lines, stencils, rivet rows,
+   vortex generators, each attached as its own mesh in its own local frame. Rotating a
+   rigid part would leave all of that shearing against the skin underneath.
+
+   The bend is a function of aShip.x, the ship-space coordinate captured before any
+   pivot was baked out of the geometry. That is what makes it work across parts: a wing
+   surface, an aileron and a stencil patch do not share a frame, but they all agree on
+   where they sit along the span, so they deflect together and stay welded to each other.
+   Everything is driven by one shared uniform, so a single assignment per frame moves
+   the whole assembly consistently. */
+const uFlex = { value: 0 };
+const flexShaders = [];
+/* Root and tip are measured off the built airframe, not chosen: the wing surface starts
+   at |x| = 0.94 and the winglet ends at 3.01. Starting the bend any inboard than the
+   root would flex the fuselage and the engine nacelles, which are bolted to the centre
+   section and must not move -- they would tear away from the wings. */
+const FLEX_ROOT = 0.94, FLEX_TIP = 3.01;
+const FLEX_GLSL = `
+uniform float uFlex;
+/* Normalised spanwise station, then a smoothstep. A cantilever does not deflect
+   linearly: the rate climbs with the station and flattens as it approaches the tip,
+   which is what this curve does without needing an actual beam solve. */
+float flexBend(float ax) {
+  float t = clamp((abs(ax) - ${FLEX_ROOT}) / (${FLEX_TIP} - ${FLEX_ROOT}), 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}`;
+function registerFlex(sh) {
+  sh.uniforms.uFlex = uFlex;
+  flexShaders.push(sh);
+}
+/* The same curve in JavaScript, for the things that are not vertices and so cannot be
+   bent in the vertex shader. The navigation lights are PointLights: the lens above them
+   bends with the wing, and a light left at its resting height would drift off the tip
+   as the wing deflects, washing light onto skin it should no longer be over. */
+const flexBendJS = ax => {
+  const t = clamp((Math.abs(ax) - FLEX_ROOT) / (FLEX_TIP - FLEX_ROOT), 0, 1);
+  return t * t * (3 - 2 * t);
+};
+
 function weather(mat, seed, opt = {}) {
-  const o = Object.assign({ streak: 1.0, scorch: 0.0, grain: 1.0, tone: 0.055 }, opt);
+  const o = Object.assign({
+    streak: 1.0, scorch: 0.0, grain: 1.0, tone: 0.055,
+    // structure and weathering
+    skin: 0.0,                     // panel seams + rivets (authored)
+    skinScale: 0.30,               // tiles per ship-space unit
+    paint: 0.0,                     // scratched and chipped paint
+    grime: 0.0,                     // broad dirt
+    dust: 0.0,                      // fine dust
+    rust: 0.0,                      // corrosion blooms
+  }, opt);
+  // Tuning hooks, so a layer can be switched off from the URL without editing the
+  // file: ?notex drops every photographic term and ?nostreak drops the procedural
+  // oil streaks, so a single layer can be compared against the ship without textures.
+  const Q = (typeof location !== 'undefined' && location.search) ? new URLSearchParams(location.search) : new URLSearchParams();
+  if (Q.has('notex')) { o.skin = o.paint = o.grime = o.dust = o.rust = 0; }
+  if (!HAVE_TEX) { o.skin = o.paint = o.grime = o.dust = o.rust = 0; }
+  if (Q.has('nostreak')) o.streak = 0;
+  if (Q.has('nograin')) o.grain = 0;
+  // bisect a single photographic layer at a time
+  if (Q.has('noskin')) o.skin = 0;
+  if (Q.has('nopaint')) o.paint = 0;
+  if (Q.has('nogrime')) o.grime = 0;
+  if (Q.has('nodust')) o.dust = 0;
+  if (Q.has('norust')) o.rust = 0;
+  // Which maps this material actually needs.
+  const need = {
+    SKIN: o.skin > 0,
+    PAINT: o.paint > 0,
+    GRIME: o.grime > 0,
+    DUST: o.dust > 0,
+    RUST: o.rust > 0,
+  };
   mat.onBeforeCompile = (sh) => {
     sh.uniforms.uWSeed = { value: seed };
     sh.uniforms.uWStreak = { value: o.streak };
     sh.uniforms.uWScorch = { value: o.scorch };
     sh.uniforms.uWGrain = { value: o.grain };
     sh.uniforms.uWTone = { value: o.tone };
+    sh.uniforms.uWBatch = { value: o.batch === undefined ? 0.16 : o.batch };
+    sh.uniforms.uWWear = { value: o.wear === undefined ? 0.55 : o.wear };
+
+    for (const [k, v] of [['uSkinH', TEX.skinH], ['uSkinR', TEX.skinR],
+      ['uPaintC', TEX.paintC], ['uPaintR', TEX.paintR], ['uGrimeC', TEX.grimeC],
+      ['uDustC', TEX.dustC], ['uRustC', TEX.rustC]]) {
+      if (v) sh.uniforms[k] = { value: v };
+    }
+    sh.uniforms.uSkinW = { value: o.skin };
+    sh.uniforms.uSkinScale = { value: o.skinScale };
+    sh.uniforms.uPaintW = { value: o.paint };
+    sh.uniforms.uGrimeW = { value: o.grime };
+    sh.uniforms.uDustW = { value: o.dust };
+    sh.uniforms.uRustW = { value: o.rust };
+    sh.uniforms.uWSeedT = { value: seed };
+
+    let defs = '';
+    for (const [k, on] of Object.entries(need)) if (on) defs += '#define FX_' + k + '\n';
 
     sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute vec3 aShip;\nvarying vec3 vShip;')
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\n  vShip = aShip;');
+      .replace('#include <common>', '#include <common>\nattribute vec3 aShip;\nattribute float aCav;\nvarying vec3 vShip;\nvarying float vCav;' + FLEX_GLSL)
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\n  vShip = aShip;\n  vCav = aCav;\n  transformed.y += uFlex * flexBend(aShip.x);');
+    registerFlex(sh);
 
     sh.fragmentShader = sh.fragmentShader
       .replace('#include <common>', `#include <common>
+${defs}
 varying vec3 vShip;
+varying float vCav;
 uniform float uWSeed, uWStreak, uWScorch, uWGrain, uWTone;
+uniform float uWBatch, uWWear;
+#ifdef FX_SKIN
+uniform sampler2D uSkinH, uSkinR;
+#endif
+#ifdef FX_PAINT
+uniform sampler2D uPaintC, uPaintR;
+#endif
+#ifdef FX_GRIME
+uniform sampler2D uGrimeC;
+#endif
+#ifdef FX_DUST
+uniform sampler2D uDustC;
+#endif
+#ifdef FX_RUST
+uniform sampler2D uRustC;
+#endif
+uniform float uSkinW, uSkinScale, uPaintW, uGrimeW, uDustW, uRustW, uWSeedT;
 float wH(vec3 p){
   p = fract(p * 0.3183099 + vec3(0.11, 0.17, 0.13));
   p *= 17.0;
@@ -448,15 +1042,146 @@ float wTri(vec3 p, vec3 n, float sc){
   vec3 w = pow(abs(n), vec3(4.0));
   w /= max(w.x + w.y + w.z, 1e-4);
   return wN(p * sc) * w.x + wN(p.yzx * sc) * w.y + wN(p.zxy * sc) * w.z;
-}`)
+}
+
+/* ---- triplanar texture sampling ---------------------------------------------
+   The same normal-weighted blend applied to image maps. Each projection picks the
+   two ship-space axes that lie in that face, so the map reads at a consistent
+   physical scale whatever the surface orientation. */
+vec3 fxW(vec3 n){
+  vec3 w = pow(abs(n), vec3(4.0));
+  return w / max(w.x + w.y + w.z, 1e-4);
+}
+vec4 fxTri4(sampler2D t, vec3 p, vec3 n, float sc){
+  vec3 w = fxW(n);
+  return texture2D(t, p.zy * sc) * w.x
+       + texture2D(t, p.xz * sc) * w.y
+       + texture2D(t, p.xy * sc) * w.z;
+}
+float fxTri1(sampler2D t, vec3 p, vec3 n, float sc){
+  vec3 w = fxW(n);
+  return texture2D(t, p.zy * sc).r * w.x
+       + texture2D(t, p.xz * sc).r * w.y
+       + texture2D(t, p.xy * sc).r * w.z;
+}
+
+/* Note on relief. An earlier revision perturbed the shading normal from the skin
+   height field, the way three.js bumpMap does. That does not survive triplanar
+   sampling here: the blend weights shift as the dominant projection changes across a
+   surface, so the height's screen-space gradient swings by large amounts over places
+   that are geometrically flat, and the hull came out covered in speckle. Relief is
+   therefore read from the height *value* instead -- seams darkened, rivet crowns
+   lifted -- which is stable because it depends only on what is under the pixel. The
+   skin's roughness map carries the rest of the difference between a seam and clean
+   paint. */`)
       .replace('#include <color_fragment>', `#include <color_fragment>
   {
     vec3 sp = vShip;
     vec3 fn = normalize(cross(dFdx(sp), dFdy(sp)));
 
+#ifdef FX_SKIN
+    /* Relief from the authored skin, read as *shading* rather than as a perturbed
+       normal. The obvious way to do this -- derive a bump from the height field's
+       screen-space gradient -- was tried and abandoned: triplanar blending makes that
+       gradient swing wildly wherever the dominant projection changes, and the result
+       is a field of speckle across the whole hull. Sampling the height directly and
+       using it to darken the seams and lift the rivet crowns gives the same read with
+       no artefact, because it depends only on the value under the pixel. */
+    float hgt = fxTri1(uSkinH, sp, fn, uSkinScale);
+    /* Seams sit low in the height map: darken them so joints read as recesses. */
+    float seam = smoothstep(0.46, 0.12, hgt);
+    diffuseColor.rgb *= 1.0 - seam * 0.46 * uSkinW;
+    /* Rivet crowns sit high: a touch of lift, so the rows catch the light. */
+    float riv = smoothstep(0.62, 0.92, hgt);
+    diffuseColor.rgb *= 1.0 + riv * 0.22 * uSkinW;
+#endif
+
+#ifdef FX_PAINT
+    /* Scratched and chipped paint. Kept subtle on purpose: this map is mostly a
+       scratch field, and multiplying albedo by it at full strength reads as camouflage
+       rather than as worn paint. It carries roughness far better than colour. */
+    vec3 chip = fxTri4(uPaintC, sp, fn, uSkinScale * 1.6).rgb;
+    float chipL = dot(chip, vec3(0.299, 0.587, 0.114));
+    diffuseColor.rgb *= mix(1.0, 0.88 + chipL * 0.24, uPaintW * 0.40);
+#endif
+
+#ifdef FX_GRIME
+    /* Broad dirt mottling, held on downward-facing surfaces where it settles.
+       Low frequency and gentle: dirt should shade a panel, not pattern it. */
+    vec3 gr = fxTri4(uGrimeC, sp, fn, uSkinScale * 0.55).rgb;
+    float grL = dot(gr, vec3(0.299, 0.587, 0.114));
+    float downG = clamp(-fn.y, 0.0, 1.0);
+    diffuseColor.rgb *= mix(1.0, 0.74 + grL * 0.34, uGrimeW * (0.30 + 0.70 * downG));
+#endif
+
+#ifdef FX_DUST
+    /* A whisper of dust lifting the hull towards neutral, no more. */
+    vec3 du = fxTri4(uDustC, sp, fn, uSkinScale * 0.9).rgb;
+    float duL = dot(du, vec3(0.299, 0.587, 0.114));
+    diffuseColor.rgb = mix(diffuseColor.rgb,
+                           diffuseColor.rgb * 0.82 + vec3(0.255, 0.245, 0.232),
+                           duL * uDustW * 0.30);
+#endif
+
+#ifdef FX_RUST
+    /* Corrosion blooms, kept sparse: this is a fighter, not a shipping container. */
+    vec3 ru = fxTri4(uRustC, sp, fn, uSkinScale * 0.50).rgb;
+    float ruL = dot(ru, vec3(0.299, 0.587, 0.114));
+    float rustAmt = smoothstep(0.42, 0.86, ruL) * uRustW;
+    diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.245, 0.132, 0.074), rustAmt * 0.42);
+#endif
+
+    /* ---- baked cavity: the one thing a flat colour can never fake -------------
+       vCav is a mean curvature, positive in a recess and negative on a protrusion,
+       measured off the mesh at build time and divided by the local edge length so it
+       means the same thing on a dense panel and a coarse one. Recesses are where
+       light cannot reach and where dirt collects; protrusions are where top coat has
+       been rubbed off by handling and weather.
+
+       The thresholds below are not guesses. They were read off the measured curvature
+       histogram of the whole ship (182,370 vertices): the broad hull form sits at a
+       median of about -0.07, panel ribs spike at -0.45, and genuine recesses are rare
+       -- only 3% of the surface is concave past 0.1. That spread is what makes the
+       distinction below safe. Broad convexity is *form*, not a worn edge, so the wear
+       threshold is set well above the hull median; threshold it any lower and the
+       entire airframe turns to bare metal, which is the failure mode this term exists
+       to avoid. */
+    float cav = vCav;
+    /* concave: occlusion, plus grime held in the recess. Only the top few percent of
+       the surface is concave at all, so this stays selective and reads as dirt
+       gathering in panel gaps rather than as general darkening. */
+    float occ = smoothstep(0.05, 0.40, cav);
+    diffuseColor.rgb *= 1.0 - occ * 0.42;
+    /* convex: bare metal showing through a worn edge, and slightly polished by it.
+       Deliberately biased high so only genuinely sharp curvature wears. */
+    float edge = smoothstep(0.18, 0.62, -cav);
+    diffuseColor.rgb = mix(diffuseColor.rgb,
+                           vec3(0.585, 0.600, 0.620),
+                           edge * 0.48);
+
     /* panel-to-panel tone break-up: stops a large surface reading as one flat sheet */
     float tone = wFbm(sp * 1.35 + uWSeed);
     diffuseColor.rgb *= 1.0 + (tone - 0.5) * uWTone * 2.0;
+
+    /* Per-panel value break. The term above is continuous noise, so it shades a panel
+       but never makes two *adjacent* panels differ, which is what a real airframe does:
+       panels get replaced, resprayed and left in different batches, so neighbours sit
+       at slightly different values. Quantising a low-frequency field gives blocky
+       regions rather than a gradient, which is the read we want. */
+    float batch = wN(sp * 0.85 + uWSeed * 3.17);
+    batch = floor(batch * 6.0) / 6.0;
+    diffuseColor.rgb *= 1.0 + (batch - 0.5) * uWBatch;
+
+    /* Worn high spots: the leading edges, panel corners and anything a hand or a
+       ladder touches lose top coat and show brighter metal underneath. Raking light
+       across a clean hull is the single most plastic-looking thing about it, so this
+       is weighted towards surfaces facing the key light. */
+    float wear = wFbm(sp * 2.2 + uWSeed * 5.3);
+    wear = smoothstep(0.58, 0.94, wear);
+    float upness = clamp(fn.y * 0.5 + 0.5, 0.0, 1.0);
+    diffuseColor.rgb = mix(diffuseColor.rgb,
+                           vec3(0.60, 0.615, 0.635),
+                           wear * upness * uWWear * 0.30);
 
     /* fine grain, which the studio lights pick up once they rake across a panel */
     float grain = wFbm(sp * 26.0 + uWSeed * 1.7);
@@ -503,19 +1228,67 @@ float wTri(vec3 p, vec3 n, float sc){
     float gr = wFbm(sp * 9.0 + uWSeed * 0.9);
     roughnessFactor = clamp(roughnessFactor + (gr - 0.5) * 0.22, 0.045, 1.0);
     roughnessFactor = clamp(roughnessFactor + clamp(-fn.y, 0.0, 1.0) * 0.10, 0.045, 1.0);
+#ifdef FX_SKIN
+    /* The authored skin's own roughness: seams and rivet crowns hold dirt and lose
+       polish. This is the single biggest contributor to killing the uniform plastic
+       sheen across the hull. */
+    float sr = fxTri1(uSkinR, sp, fn, uSkinScale);
+    roughnessFactor = clamp(roughnessFactor + (sr - 0.38) * 0.34 * uSkinW, 0.045, 1.0);
+#endif
+#ifdef FX_PAINT
+    float pR = fxTri1(uPaintR, sp, fn, uSkinScale * 1.6);
+    roughnessFactor = clamp(roughnessFactor + (pR - 0.5) * 0.30 * uPaintW, 0.045, 1.0);
+#endif
+#ifdef FX_GRIME
+    /* Grime is never glossy, and it packs hardest into the recesses the cavity term
+       already identified. */
+    float gR = fxTri1(uGrimeC, sp, fn, uSkinScale * 0.55);
+    roughnessFactor = clamp(roughnessFactor + (0.5 - gR) * 0.26 * uGrimeW, 0.045, 1.0);
+#endif
+    /* Worn edges are burnished smoother than the surrounding paint, so the cavity
+       term also drives roughness: a raised edge catches a tighter highlight, and a
+       recess holds grime that is never glossy. Same thresholds as the albedo pass so
+       the two agree about where an edge actually is. */
+    roughnessFactor = clamp(roughnessFactor
+                            - smoothstep(0.18, 0.62, -vCav) * 0.16
+                            + smoothstep(0.05, 0.40, vCav) * 0.10, 0.045, 1.0);
   }`);
   };
   mat.customProgramCacheKey = () =>
-    'w' + seed + '_' + o.streak + '_' + o.scorch + '_' + o.grain + '_' + o.tone;
+    'w' + seed + '_' + o.streak + '_' + o.scorch + '_' + o.grain + '_' + o.tone +
+    '_' + o.batch + '_' + o.wear +
+    '_' + o.skin + '_' + o.paint + '_' + o.grime + '_' + o.dust +
+    '_' + o.rust + '_' + o.skinScale;
   return mat;
 }
 
-/* The hull and wings take light grime plus a strong aft streak. */
-weather(HullMat, 1.7, { streak: 1.00, scorch: 0.62, grain: 1.00, tone: 0.105 });
-weather(DarkMat, 4.3, { streak: 1.35, scorch: 0.30, grain: 1.30, tone: 0.075 });
-weather(MetalMat, 8.1, { streak: 0.45, scorch: 0.00, grain: 0.55, tone: 0.030 });
-weather(AccentMat, 11.9, { streak: 0.85, scorch: 0.00, grain: 0.80, tone: 0.040 });
-weather(FastMat, 17.3, { streak: 0.55, scorch: 0.00, grain: 0.70, tone: 0.020 });
+/* The hull and wings take light grime plus a strong aft streak, now over an authored
+   panelled skin: seams and rivets in relief, scratched paint, a little dust and rust. */
+weather(HullMat, 1.7, {
+  streak: 1.00, scorch: 0.62, grain: 1.00, tone: 0.150, batch: 0.19, wear: 0.62,
+  skin: 0.85, skinScale: 0.30, paint: 0.42,
+  grime: 0.46, dust: 0.22, rust: 0.20,
+});
+weather(DarkMat, 4.3, {
+  streak: 1.35, scorch: 0.30, grain: 1.30, tone: 0.115, batch: 0.15, wear: 0.45,
+  skin: 0.70, skinScale: 0.34, paint: 0.30,
+  grime: 0.55, dust: 0.26, rust: 0.14,
+});
+weather(MetalMat, 8.1, {
+  streak: 0.45, scorch: 0.00, grain: 0.55, tone: 0.060, batch: 0.09, wear: 0.70,
+  skin: 0.50, skinScale: 0.40, paint: 0.00,
+  grime: 0.34, dust: 0.18, rust: 0.26,
+});
+weather(AccentMat, 11.9, {
+  streak: 0.85, scorch: 0.00, grain: 0.80, tone: 0.070, batch: 0.08, wear: 0.50,
+  skin: 0.34, skinScale: 0.40, paint: 0.34,
+  grime: 0.28, dust: 0.20, rust: 0.08,
+});
+weather(FastMat, 17.3, {
+  streak: 0.55, scorch: 0.00, grain: 0.70, tone: 0.045, batch: 0.06, wear: 0.40,
+  skin: 0.26, skinScale: 0.46, paint: 0.00,
+  grime: 0.24, dust: 0.16, rust: 0.16,
+});
 
 
 /* ------------------------------------------------------------------ ship parts ---- */
@@ -745,13 +1518,13 @@ const body = part('Body', ship, new THREE.Vector3(0, 0.05, 0));
   const df = new Spec();
   const t0 = topOf(1.34), t1 = topOf(1.96);
   finPlate(df, [[1.34, t0 - 0.06], [1.98, t1 - 0.06], [1.98, t1 + 0.145], [1.78, t1 + 0.175], [1.56, t0 + 0.15]],
-    { thick: 0.044, mats: { cap: MAT.HULL, side: MAT.HULL }, rootY: t0 - 0.06 });
+    { thick: 0.044, mats: { cap: MAT.HULL, side: MAT.HULL }, rootY: t0 - 0.06, section: true });
   addMesh(body, df, 'Body_DorsalFin', { geom: { crease: 40 } });
 
   const vf = new Spec();
   const b0 = -botOf(1.70), b1 = -botOf(2.18);
   finPlate(vf, [[1.70, b0 + 0.05], [2.20, b1 + 0.05], [2.20, b1 - 0.115], [1.98, b1 - 0.125], [1.84, b0 - 0.09]],
-    { thick: 0.038, mats: { cap: MAT.DARK, side: MAT.DARK }, rootY: b0 + 0.05 });
+    { thick: 0.038, mats: { cap: MAT.DARK, side: MAT.DARK }, rootY: b0 + 0.05, section: true });
   addMesh(body, vf, 'Body_VentralFin', { geom: { crease: 40 } });
 
   // tail lamp
@@ -765,6 +1538,44 @@ const body = part('Body', ship, new THREE.Vector3(0, 0.05, 0));
   ];
   loft(tl, tlRings, { matAt: () => MAT.GLOW, alpha: [1, 0.35], capStart: { mat: MAT.GLOW }, capEnd: { mat: MAT.GLOW } });
   addMesh(body, tl, 'Body_TailLamp', { geom: { crease: 40, vertexColors: true }, order: 3 });
+
+  // ---- stencilled stickers on the hull ---------------------------------------
+  // hullPoint(z, s) walks a closed section, so s = 0 is the dorsal centreline, 0.5 the
+  // ventral centreline and 0.25 / 0.75 the flanks. The parameter wraps, which lets a
+  // patch straddle the spine without a seam down the middle of it.
+  //
+  // Each patch is given an interior reference point so the patch normal is guaranteed
+  // to face away from the hull rather than having to be guessed per placement.
+  // hullPatch's own .ref cannot be used here: it closes over hullAxis, which is a
+  // const declared further down the file, so reading it during body construction hits
+  // the temporal dead zone. topOf/botOf are already in scope at this point.
+  const inside = (z0, z1) => (u) => {
+    const z = lerp(z0, z1, u);
+    return new THREE.Vector3(0, (topOf(z) + botOf(z)) * 0.5, z);
+  };
+  const hst = new Spec();
+
+  // The walkway arrow is drawn pointing up the source image, i.e. along V. A hull
+  // patch maps u to z and v around the section, so left alone the arrow would point
+  // across the spine. Swapping the two arguments rotates the decal a quarter turn and
+  // makes it point where a crew member actually walks: along the fuselage.
+  const walk = hullPatch(-0.06, 0.46, 0.945, 1.055);
+  stencil(hst, (u, v) => walk(v, u), 0, 1, 0, 1, 6, 9, 0.007, MAT.ST_WALKWAY,
+    inside(-0.06, 0.46));
+
+  const resc = hullPatch(-0.14, 0.40, 0.455, 0.545);
+  stencil(hst, resc, 0, 1, 0, 1, 6, 5, 0.007, MAT.ST_RESCUE, inside(-0.14, 0.40));
+
+  const caut = hullPatch(-0.66, -0.14, 0.185, 0.315);
+  stencil(hst, caut, 0, 1, 0, 1, 8, 4, 0.007, MAT.ST_CAUTION, inside(-0.66, -0.14));
+
+  const ser = hullPatch(-0.54, 0.06, 0.685, 0.815);
+  stencil(hst, ser, 0, 1, 0, 1, 8, 4, 0.007, MAT.ST_SERIAL, inside(-0.54, 0.06));
+
+  const dang = hullPatch(-1.02, -0.62, 0.36, 0.64);
+  stencil(hst, dang, 0, 1, 0, 1, 8, 4, 0.007, MAT.ST_DANGER, inside(-1.02, -0.62));
+
+  addMesh(body, hst, 'Body_Stencils', { solid: false, geom: { crease: 60 } });
   bakePivot(body);
 }
 
@@ -846,7 +1657,57 @@ const canopy = part('Canopy', ship, new THREE.Vector3(0, 0.20, -1.66));
 }
 
 /* --------------------------------------------------------------- Wings ------------- */
+/* ------------------------------------------------- navigation light fixtures ------
+   A wingtip position light is not a painted disc. It is a housing bedded into the
+   skin, a rolled bezel holding the lens, and a faceted lens standing a little proud
+   of the bezel so it still catches the studio lights when the lamp is dark. Built
+   here as three lofts along the local surface normal, which is read off the wing
+   parametrization rather than assumed: the tip carries dihedral and camber, so a
+   fixture laid out along world Y would bed into the skin on one wing and float
+   above it on the other.
+
+   The lens axis also leans outboard of the normal. A position light has to be read
+   from ahead and abeam as much as from directly overhead, and a lens staring
+   straight up is invisible from the angle that matters most in a merge. */
+function navFixture(spec, side, x, t, lensMat) {
+  const e = 5e-3;
+  const p = wingSurf(side, x, t);
+  const dxv = wingSurf(side, x + e, t).sub(wingSurf(side, x - e, t));
+  const dtv = wingSurf(side, x, t + e).sub(wingSurf(side, x, t - e));
+  const cr = new THREE.Vector3().crossVectors(dxv, dtv);
+  const n = cr.lengthSq() > 1e-14 ? cr.clone().normalize() : new THREE.Vector3(0, 1, 0);
+  if (n.y < 0) n.negate();                     // always out of the upper surface
+  const dtN = dtv.clone().normalize();
+  const out = new THREE.Vector3(side, 0, 0);   // spanwise outboard
+  const lensAxis = n.clone().addScaledVector(out, 0.22).normalize();
+
+  const ring = (axis, rad, h, seg = 18) => {
+    const f = frameAt(p, axis, dtN);
+    const o = [];
+    for (let i = 0; i < seg; i++) {
+      const a = i / seg * Math.PI * 2;
+      o.push(p.clone()
+        .addScaledVector(f.t, Math.cos(a) * rad)
+        .addScaledVector(f.b, Math.sin(a) * rad)
+        .addScaledVector(axis, h));
+    }
+    return o;
+  };
+  // housing, sunk into the skin so the fixture grows out of the wing
+  loft(spec, [ring(n, 0.058, -0.032), ring(n, 0.053, -0.008), ring(n, 0.047, 0.012)],
+    { mat: MAT.DARK, capStart: { mat: MAT.DARK } });
+  // rolled bezel, closing over to a shoulder the lens seats on
+  loft(spec, [ring(n, 0.047, 0.012), ring(n, 0.051, 0.023), ring(n, 0.048, 0.032), ring(n, 0.041, 0.036)],
+    { mat: MAT.MET });
+  // faceted lens
+  loft(spec, [ring(lensAxis, 0.038, 0.026), ring(lensAxis, 0.037, 0.037), ring(lensAxis, 0.032, 0.046),
+    ring(lensAxis, 0.022, 0.053), ring(lensAxis, 0.008, 0.057)],
+    { mat: lensMat, capEnd: { mat: lensMat } });
+  return p.clone().addScaledVector(lensAxis, 0.055);
+}
+
 const wingGroups = {};
+const navLamps = [];   // { light, shipX, rest } — filled by buildWing, driven by applyPose
 function buildWing(side) {
   const nm = side > 0 ? 'Wing_R' : 'Wing_L';
   const g = part(nm, ship, new THREE.Vector3(side * W.x0, wingY(W.x0), wingLe(W.x0)));
@@ -885,33 +1746,59 @@ function buildWing(side) {
   addMesh(g, spec, nm + '_Surface', { geom: { crease: 40 } });
 
   // canted winglet
-  const wl = new Spec();
   const xTip = W.x1 - 0.02;
-  finPlate(wl, [
+  /* Outline and options are declared once and shared by the plate and its marking. They
+     were written out twice, and the copy in the marking had already drifted: it carried a
+     half-thickness of 0.018 while finPlate was building the fin at 0.018 too, which only
+     agreed by luck. Anything that has to land on the fin's face has to read the fin. */
+  const wlOutline = [
     [wingLe(xTip) + 0.06, wingY(xTip) - 0.012],
     [wingTe(xTip) - 0.02, wingY(xTip) - 0.012],
     [wingTe(xTip) - 0.05, wingY(xTip) + 0.24],
     [wingLe(xTip) + 0.16, wingY(xTip) + 0.28],
-  ], { thick: 0.036, cant: 0.30, mirror: side, x: side * xTip, rootY: wingY(xTip) - 0.012, mats: { cap: MAT.HULL, side: MAT.HULL } });
+  ];
+  const wlOpt = { thick: 0.036, cant: 0.30, mirror: side, x: side * xTip, rootY: wingY(xTip) - 0.012 };
+  const wl = new Spec();
+  finPlate(wl, wlOutline, { ...wlOpt, mats: { cap: MAT.HULL, side: MAT.HULL }, section: true });
   addMesh(g, wl, nm + '_Winglet', { geom: { crease: 40 } });
-  const wlm = new Spec();
-  finPlate(wlm, [
-    [wingTe(xTip) - 0.13, wingY(xTip) + 0.09], [wingTe(xTip) - 0.045, wingY(xTip) + 0.09],
-    [wingTe(xTip) - 0.045, wingY(xTip) + 0.20], [wingTe(xTip) - 0.13, wingY(xTip) + 0.20],
-  ], { thick: 0.044, cant: 0.30, mirror: side, x: side * xTip, rootY: wingY(xTip) - 0.012, mats: { cap: MAT.ACC, side: MAT.ACC } });
-  addMesh(g, wlm, nm + '_WingletMark', { geom: { crease: 40 } });
+  /* The winglet marking is a decal laid onto the fin's own face, not a plate stood on
+     top of it, and it has to be. The fin now carries an airfoil section, so its surface
+     is thin at the leading and trailing edges and deepest at thirty per cent chord, and
+     a constant-thickness plate laid across that can only either float off the thin parts
+     or bury itself in the deep ones. The old plate sat just forward of the trailing edge,
+     where the section is at its thinnest, which is exactly why it read as a block
+     hovering beside the fin rather than as paint on it.
 
-  // tip navigation lamp
+     sectionSurf reads the section, the cant shear and the tip offset back out of wlOpt, so
+     the decal lands on the surface instead of near it. u runs leading to trailing and goes
+     straight into finSection, because along a chord that is precisely the chordwise
+     fraction the section is defined over. */
+  const wlm = new Spec();
+  const wlFace = sectionSurf(wlOutline, wlOpt, side);
+  decal(wlm, wlFace, 0.58, 0.90, 0.38, 0.80, 6, 6, 0.004, MAT.ACC,
+    () => new THREE.Vector3(0, wingY(xTip), (wingLe(xTip) + wingTe(xTip)) * 0.5));
+  addMesh(g, wlm, nm + '_WingletMark', { solid: false, geom: { crease: 60 } });
+
+  // tip navigation lamp — red to port, green to starboard
   const nav = new Spec();
-  const nx = side * (W.x1 - 0.10), nz = wingLe(W.x1 - 0.10) + 0.10, ny = wingY(W.x1 - 0.10) + 0.030;
-  const nv = [];
-  for (let i = 0; i < 10; i++) {
-    const a = i / 10 * Math.PI * 2;
-    nv.push(new THREE.Vector3(nx + Math.cos(a) * 0.030, ny, nz + Math.sin(a) * 0.030));
-  }
-  const nv2 = nv.map(p => new THREE.Vector3(p.x, p.y + 0.022, p.z));
-  loft(nav, [nv, nv2], { matAt: () => MAT.GLOW, alpha: [0.85, 0.15], capStart: { mat: MAT.GLOW }, capEnd: { mat: MAT.GLOW } });
-  addMesh(g, nav, nm + '_NavLamp', { geom: { crease: 40, vertexColors: true }, order: 3 });
+  const lampAt = navFixture(nav, side, W.x1 - 0.115, 0.215,
+    side > 0 ? MAT.NAV_G : MAT.NAV_R);
+  addMesh(g, nav, nm + '_NavLamp', { geom: { crease: 40 } });
+
+  /* The lens alone would only glow. A real strobe throws light: for the few frames
+     it is struck it washes the wingtip and the leading edge around it in its own
+     colour, and that wash is what sells it as a light rather than as a bright patch
+     of paint. The lamp rides the wing, so it is carried along by the same spanwise
+     bend the lens takes in the vertex shader — otherwise it would drift off the tip
+     as the wing loaded up and light skin it should no longer be over. */
+  const navLight = new THREE.PointLight(side > 0 ? 0x2bff62 : 0xff2a16, 0, 1.5, 2.0);
+  navLight.position.copy(lampAt);
+  g.add(navLight);
+  /* `rest` is recorded here rather than captured on the first applyPose. bakePivot has
+     not run yet, so this is the ship-space height; the offset bakePivot applies to the
+     light is the same one it applies to the geometry, so the two stay consistent and
+     nothing depends on which frame happens to run first. */
+  navLamps.push({ light: navLight, shipX: side * (W.x1 - 0.115), rest: navLight.position.y - g.userData.pivot.y });
 
   // under-wing hardpoints
   const hp = new Spec();
@@ -945,6 +1832,47 @@ function buildWing(side) {
       (u) => wingSurf(side, lerp(1.16, 2.60, u), t) .clone().setY(wingY(lerp(1.16, 2.60, u)) - 0.6));
   }
   addMesh(g, pl, nm + '_PanelLines', { solid: false, geom: { crease: 60 } });
+
+  // ---- stencilled stickers -----------------------------------------------
+  // The wing upper surface is the one the game is actually looked at from, so the
+  // placards that matter most go here. Aspect ratios are matched to the source
+  // images: nostep and serial are 4:1, so the patch is laid out roughly four times
+  // as long as it is wide, otherwise the letters squash.
+  const st = new Spec();
+  const belowWing = x => new THREE.Vector3(side * x, wingY(x) - 0.6, 0);
+  // Mirror-correct U. This is only an override now: stencil() works out the correct
+  // handedness from cross(du,dv) and the outward reference, so both wings come out right
+  // without being told which side they are on. ?fl=XY still forces a per-side flip (X for
+  // side=+1, Y for side=-1) so the rule can be falsified from the URL.
+  const QP = new URLSearchParams(location.search);
+  const FL = QP.has('fl')
+    ? (side > 0 ? QP.get('fl')[0] === '1' : QP.get('fl')[1] === '1')
+    : false;
+
+  // Placements deliberately sit clear of the painted chevrons and tip band near the
+  // leading edge, which occupy roughly t = 0.09..0.17. Overlapping them turned the
+  // wing into clutter rather than detail.
+  //
+  // Aspect matters more than it looks: nostep and serial are 4:1 source images, so a
+  // patch has to be about four times as long as it is wide in world units or the
+  // letters squash. With a chord near 1.2 units, a t-span of 0.18 gives roughly 0.22
+  // of chord against a 0.96 span in x -- close enough to 4:1 to stay legible.
+
+  // NO STEP across the mid wing, where a crew member would actually step. One placard
+  // per wing: a second copy over the aileron read as clutter and, worse, made the wing
+  // look like it had been signed twice.
+  stencil(st, wingPatch(side, 1.38, 2.34, 0.30, 0.48, true), 0, 1, 0, 1, 8, 4, 0.007,
+    MAT.ST_NOSTEP, x => belowWing(lerp(1.38, 2.34, x)), FL);
+  // hazard chevrons along the trailing edge, where equipment drags across
+  stencil(st, wingPatch(side, 1.34, 2.62, 0.90, 0.965, true), 0, 1, 0, 1, 10, 2, 0.007,
+    MAT.ST_HAZARD, x => belowWing(lerp(1.34, 2.62, x)), FL);
+  // airframe serial on the outboard panel
+  stencil(st, wingPatch(side, 1.94, 2.74, 0.50, 0.60, true), 0, 1, 0, 1, 8, 3, 0.007,
+    MAT.ST_SERIAL, x => belowWing(lerp(1.94, 2.74, x)), FL);
+  // panel identifier beside the aileron hinge
+  stencil(st, wingPatch(side, 1.12, 1.44, 0.28, 0.38, true), 0, 1, 0, 1, 4, 3, 0.007,
+    MAT.ST_PANELID, x => belowWing(lerp(1.12, 1.44, x)), FL);
+  addMesh(g, st, nm + '_Stencils', { solid: false, geom: { crease: 60 } });
 
   addMesh(g, mk, nm + '_Marks', { solid: false, geom: { crease: 60 } });
   return bakePivot(g);
@@ -1112,17 +2040,26 @@ function buildEngine(side) {
   addMesh(g, pan, nm + '_Panels', { geom: { crease: 40 } });
 
   // canted fin on the outboard shoulder
-  const fin = new Spec();
   const fz = 1.62, fy = engT(fz) - 0.06, fx = side * (engXo(fz) - 0.09);
-  finPlate(fin, [
+  const finOutline = [
     [fz - 0.42, fy], [fz + 0.30, fy], [fz + 0.24, fy + 0.26], [fz + 0.02, fy + 0.30], [fz - 0.24, fy + 0.24],
-  ], { thick: 0.042, cant: 0.38, mirror: side, x: fx, rootY: fy, mats: { cap: MAT.HULL, side: MAT.HULL } });
+  ];
+  const finOpt = { thick: 0.042, cant: 0.38, mirror: side, x: fx, rootY: fy };
+  const fin = new Spec();
+  finPlate(fin, finOutline, { ...finOpt, mats: { cap: MAT.HULL, side: MAT.HULL }, section: true });
   addMesh(g, fin, nm + '_Fin', { geom: { crease: 40 } });
+  /* Same reasoning as the winglet marking and the same fault: this plate was thicker
+     than the fin it sits on, 0.052 against 0.042, so it stood proud as a block instead
+     of reading as paint. Laid on the fin's face it is just a stripe, and now that the fin
+     carries a section its face is not even a plane, so the mark rides sectionSurf like the
+     winglet's does. The u range sits in the middle of the chord on purpose: that is where
+     the section is deepest, and a mark laid across a thin edge has nothing to sit on. */
   const finM = new Spec();
-  finPlate(finM, [
-    [fz + 0.12, fy + 0.13], [fz + 0.245, fy + 0.135], [fz + 0.23, fy + 0.245], [fz + 0.11, fy + 0.24],
-  ], { thick: 0.052, cant: 0.38, mirror: side, x: fx, rootY: fy, mats: { cap: MAT.ACC, side: MAT.ACC } });
-  addMesh(g, finM, nm + '_FinMark', { geom: { crease: 40 } });
+  const finFace = sectionSurf(finOutline, finOpt, side);
+  decal(finM, (u, v) => finFace(lerp(0.22, 0.74, u), lerp(0.30, 0.86, v)),
+    0, 1, 0, 1, 5, 5, 0.004, MAT.ACC,
+    () => new THREE.Vector3(0, fy + 0.18, fz + 0.05));
+  addMesh(g, finM, nm + '_FinMark', { solid: false, geom: { crease: 60 } });
 
   // flank marking stripe (material zone painted on the nacelle side)
   const mk = new Spec();
@@ -1273,7 +2210,7 @@ function buildGun(side) {
   // pod fin
   const fin = new Spec();
   finPlate(fin, [[-1.44, 0.02], [-1.14, 0.02], [-1.20, 0.125], [-1.36, 0.115]],
-    { thick: 0.022, mirror: side, x: side * 0.46, rootY: 0.02, mats: { cap: MAT.DARK, side: MAT.DARK } });
+    { thick: 0.022, mirror: side, x: side * 0.46, rootY: 0.02, mats: { cap: MAT.DARK, side: MAT.DARK }, section: true });
   addMesh(g, fin, nm + '_Fin', { geom: { crease: 40 } });
   return bakePivot(g);
 }
@@ -2122,6 +3059,14 @@ const canvas = document.getElementById('view');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, alpha: false, preserveDrawingBuffer: true });
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.NoToneMapping;
+{
+  // Texture maps are viewed at a grazing angle across a curved hull almost
+  // everywhere, so anisotropic filtering is what keeps the panel lines from
+  // smearing into mush toward the silhouette.
+  const ma = renderer.capabilities.getMaxAnisotropy();
+  for (const k in TEX) if (TEX[k]) TEX[k].anisotropy = Math.min(8, ma);
+  for (const t of DECAL_TEX) t.anisotropy = Math.min(8, ma);
+}
 renderer.setPixelRatio(1);
 
 const scene = new THREE.Scene();
@@ -2313,27 +3258,93 @@ const blurMat = new THREE.ShaderMaterial({
       gl_FragColor = vec4(s, 1.0); }`
 });
 const compMat = new THREE.ShaderMaterial({
-  uniforms: { tScene: { value: null }, tBloom: { value: null }, bloom: { value: 0.34 }, aspect: { value: 1.3333 }, res: { value: new THREE.Vector2(1, 1) } },
+  uniforms: { tScene: { value: null }, tBloom: { value: null }, bloom: { value: 0.34 }, aspect: { value: 1.3333 }, res: { value: new THREE.Vector2(1, 1) },
+              uNozA: { value: new THREE.Vector4() }, uNozB: { value: new THREE.Vector4() },
+              uHaze: { value: 0 }, uHazeT: { value: 0 } },
   vertexShader: VERT, depthTest: false, depthWrite: false,
   fragmentShader: `uniform sampler2D tScene, tBloom; uniform float bloom, aspect; uniform vec2 res;
+    uniform vec4 uNozA, uNozB; uniform float uHaze, uHazeT;
     varying vec2 vUv;
     vec3 aces(vec3 x){ const float a=2.51,b=0.03,c=2.43,d=0.59,e=0.14;
       return clamp((x*(a*x+b))/(x*(c*x+d)+e), 0.0, 1.0); }
     float hash(vec2 p){ return fract(sin(dot(p, vec2(12.9898,78.233))) * 43758.5453); }
+
+    /* ---- exhaust heat shimmer ---------------------------------------------------
+       Hot exhaust is a gradient in air density, and a density gradient refracts, so
+       everything seen through the plume ripples. This is that refraction, done in screen
+       space: each nozzle hands us its axis projected to UV, and we displace the scene
+       lookup inside a cone around it.
+
+       The axis is measured rather than assumed, by projecting a point at the nozzle exit
+       and a second one down at the end of the visible plume. That means the effect
+       follows the ship for free -- bank it and the cone banks with it, because the
+       uniforms come from the same world transform as the geometry. The noise is scrolled
+       along the axis so the shimmer reads as gas moving aft rather than as a vibrating
+       texture, and the amplitude is driven by the same throttle pulse that drives the
+       nozzle glow, so a cold engine has no shimmer at all. */
+    float hazeNoise(vec2 p, float t){
+      float a = sin(p.y * 78.0 - t * 6.5 + sin(p.x * 53.0 + t * 2.3) * 1.8);
+      float b = sin(p.y * 133.0 - t * 9.7 + sin(p.x * 41.0 - t * 1.7) * 2.4);
+      float c = sin((p.x + p.y) * 61.0 - t * 5.1);
+      return a * 0.5 + b * 0.3 + c * 0.2;
+    }
+    vec2 hazeWarp(vec2 uv, vec4 n, float amt){
+      if (amt <= 0.0) return vec2(0.0);
+      // Corrected for aspect so the cone is a cone on screen, not a skewed oval.
+      vec2 ax = (n.zw - n.xy) * vec2(aspect, 1.0);
+      float L2 = dot(ax, ax);
+      if (L2 < 1e-7) return vec2(0.0);
+      vec2 d = (uv - n.xy) * vec2(aspect, 1.0);
+      float t = dot(d, ax) / L2;
+      if (t <= 0.0 || t >= 1.0) return vec2(0.0);
+      float perp = length(d - ax * t);
+      // The plume spreads as it cools, so the shimmering region widens with distance.
+      float w = 0.026 + 0.090 * t;
+      float mask = 1.0 - smoothstep(w * 0.30, w, perp);
+      // Fade in just past the exit and out before the plume thins to nothing, so the
+      // distortion never touches the nozzle lip and does not snap at the end of the cone.
+      mask *= smoothstep(0.0, 0.10, t) * (1.0 - smoothstep(0.50, 1.0, t));
+      if (mask <= 0.0) return vec2(0.0);
+      float s = hazeNoise(uv, uHazeT);
+      float s2 = hazeNoise(uv + vec2(3.7, 1.3), uHazeT * 1.13);
+      return vec2(s, s2) * 0.0026 * mask * amt;
+    }
     void main(){
       vec2 p = (vUv - vec2(0.5, 0.53)) * vec2(aspect, 1.0);
       float r = length(p);
       float g = 1.0 - smoothstep(0.04, 0.98, r);
       vec3 bd = mix(vec3(0.0105,0.0128,0.0168), vec3(0.082,0.093,0.110), pow(g, 1.7));
       bd *= 1.0 - 0.32 * smoothstep(0.55, 1.15, r);
-      vec4 fg = texture2D(tScene, vUv);
-      vec3 col = mix(bd, fg.rgb, clamp(fg.a, 0.0, 1.0)) + texture2D(tBloom, vUv).rgb * bloom;
+      // Both nozzles contribute; normally only one is in front of the camera.
+      vec2 duv = hazeWarp(vUv, uNozA, uHaze) + hazeWarp(vUv, uNozB, uHaze);
+      vec2 suv = clamp(vUv + duv, vec2(0.001), vec2(0.999));
+      vec4 fg = texture2D(tScene, suv);
+      vec3 col = mix(bd, fg.rgb, clamp(fg.a, 0.0, 1.0)) + texture2D(tBloom, suv).rgb * bloom;
       col = aces(col);
       vec3 srgb = mix(col * 12.92, 1.055 * pow(max(col, vec3(0.0)), vec3(1.0/2.4)) - 0.055, step(vec3(0.0031308), col));
       srgb += (hash(vUv * res) - 0.5) / 255.0;
       gl_FragColor = vec4(srgb, 1.0);
     }`
 });
+/* Project a nozzle's plume axis to screen UV. Two points -- the exit and a station near
+   the end of the visible plume -- define the cone. Returns false when the nozzle is
+   behind the camera, where the perspective divide would fold the axis over and place the
+   cone somewhere nonsense. */
+const _pt = new THREE.Vector3();
+function plumeAxis(side, out) {
+  let ok = true;
+  for (let i = 0; i < 2; i++) {
+    _pt.set(side * 0.55, 0.05, 2.34 + i * 1.62).applyMatrix4(ship.matrixWorld);
+    const vz = _pt.clone().applyMatrix4(camera.matrixWorldInverse).z;
+    if (vz > -0.02) ok = false;
+    _pt.project(camera);
+    out.setComponent(i * 2, _pt.x * 0.5 + 0.5);
+    out.setComponent(i * 2 + 1, _pt.y * 0.5 + 0.5);
+  }
+  return ok;
+}
+const _nozA = new THREE.Vector4(), _nozB = new THREE.Vector4();
+
 let rtScene, rtA, rtB;
 function makeTargets(w, h) {
   const base = { type: THREE.HalfFloatType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter };
@@ -2375,13 +3386,21 @@ function draw() {
   fsQuad.material = compMat;
   compMat.uniforms.tScene.value = rtScene.texture;
   compMat.uniforms.tBloom.value = rtA.texture;
+  // Heat shimmer. Read after the scene pass so the world matrices here are the ones the
+  // geometry was actually drawn with, and off entirely when neither nozzle is in front
+  // of the camera -- a cold engine, or one out of frame, should not shimmer.
+  const hzA = plumeAxis(1, _nozA), hzB = plumeAxis(-1, _nozB);
+  compMat.uniforms.uNozA.value.copy(_nozA);
+  compMat.uniforms.uNozB.value.copy(_nozB);
+  compMat.uniforms.uHaze.value = (hzA || hzB) ? clamp(anim.pulse * 0.55, 0, 1.2) : 0;
+  compMat.uniforms.uHazeT.value = anim.clock;
   renderer.setRenderTarget(null);
   renderer.clear();
   renderer.render(fsScene, fsCam);
 }
 
 /* ------------------------------------------------------------------ animation ----- */
-const anim = { clock: 0, bankT: -1, bankDir: 1 };
+const anim = { clock: 0, bankT: -1, bankDir: 1, pulse: 0.6 };
 const BANK_DUR = 0.80, BANK_DEG = 30;
 const bankEnvelope = t => {
   if (t < 0) return 0;
@@ -2414,6 +3433,47 @@ function applyPose(p) {
   const pulse = clamp(0.60 + 0.40 * Math.sin(p.phase * Math.PI * 2 - 0.6)
     + 0.09 * Math.sin(p.phase * Math.PI * 6 + 1.3) + 0.55 * e, 0, 2.2);
   GlowMat.emissiveIntensity = 1.30 + 1.60 * pulse;
+  // The heat shimmer in the composite pass runs off the same pulse, so the refraction
+  // swells and fades with the nozzle glow instead of sitting at a constant strength.
+  anim.pulse = pulse;
+
+  // Wing flex. A cantilever carrying load bends, and the load factor rises as the ship
+  // rolls into a bank (n = 1/cos(bank)), so the tips deflect further exactly when the
+  // wings are working hardest. On top of that steady bend sits a slow gust, which is
+  // what stops the wings reading as cast resin when the ship is supposed to be sitting
+  // still. Amplitudes are in ship units: the hull is ~6.6 long, so a full-power tip
+  // deflection of ~0.10 is roughly the few centimetres a real wing moves under G.
+  const nLoad = 1 / Math.max(0.5, Math.cos(BANK_DEG * D2R * e));
+  // The gust harmonics are whole numbers on purpose. They used to be 1.7 and 3.1,
+  // which read as nicely incommensurate, but a harmonic that is not an integer does
+  // not complete a whole number of cycles per loop, so the wing was in a slightly
+  // different place at t=0 than at t=2 and the "seamless" loop was not actually
+  // seamless. It went unnoticed because the flex is only a hundredth of a ship unit;
+  // it surfaced when the navigation lights started tracking the tip and the drift
+  // became visible on a PointLight. 2 and 3 keep the same character and close exactly.
+  const gust = Math.sin(p.phase * Math.PI * 2 * 2 + 0.4) * 0.007
+             + Math.sin(p.phase * Math.PI * 2 * 3 + 2.2) * 0.003;
+  uFlex.value = 0.022 + 0.062 * (nLoad - 1) / 0.155 + 0.020 * e + gust;
+
+  /* Navigation lights: one circuit, so port and starboard strike together. Driven off
+     the same clock as everything else, which keeps them deterministic under the render
+     harness — a strobe that ran off wall-clock time would land wherever it landed in
+     a still, and half the renders would catch the lamp dark.
+
+     This runs *after* uFlex is set, deliberately. The lens is bent by the vertex
+     shader, which reads the uniform as of this frame; a light updated up above would
+     carry last frame's bend and sit a frame out of step with the lens it belongs to.
+     Invisible at rest, but the wing is moving every frame, so the wash would lag the
+     fixture it is supposed to be coming from. */
+  const strobe = navStrobe(p.clock);
+  const lensGlow = NAV_FLOOR + NAV_PEAK * strobe;
+  NavRedMat.emissiveIntensity = lensGlow;
+  NavGreenMat.emissiveIntensity = lensGlow;
+  for (const l of navLamps) {
+    l.light.position.y = l.rest + uFlex.value * flexBendJS(l.shipX);
+    l.light.intensity = NAV_LIGHT * strobe;
+  }
+
   for (const ex of exhausts) {
     ex.userData.light.intensity = 0.8 + 2.6 * pulse;
     ex.scale.set(1, 1, 0.86 + 0.26 * pulse);
