@@ -81,6 +81,8 @@ function printHelp() {
   process.stdout.write(`shot.mjs — headless renders of the KESTREL-VII scene
 
   --views <a,b,c>   named views to capture (default: all seven)
+                    plus the harness-only "intake" close-up, which is not a page view
+                    and adds no HUD button
   --clock <s>       animation clock for every shot, so runs are comparable (0.35)
   --bank <t>        bank timeline position; omit for idle
   --width / --height  render size (1200 x 900)
@@ -298,9 +300,47 @@ const stats = await page.evaluate(() => window.RENDER.stats());
 if (!args.keepUI) await page.evaluate(() => window.RENDER.hideUI());
 await page.evaluate(({ w, h }) => window.RENDER.setSize(w, h), { w: args.width, h: args.height });
 
+/* Real input events, because the camera only moves through the page's own handlers:
+   window.RENDER.orbit() is a getter, so there is no way to place the camera from
+   outside except to be a hand. Dragging is what the below-horizon shot already does. */
+async function dragBy(dx, dy, steps = 12) {
+  const cx = args.width / 2, cy = args.height / 2;
+  await page.mouse.move(cx, cy);
+  await page.mouse.down();
+  for (let i = 1; i <= steps; i++) await page.mouse.move(cx + (dx * i) / steps, cy + (dy * i) / steps);
+  await page.mouse.up();
+}
+/* The wheel handler reads e.deltaY and folds it into zoom exponentially, so the total
+   matters and its distribution does not. Split anyway: one very large deltaY can be
+   clamped or coalesced by the compositor, and a clamped zoom is silent. */
+async function wheelBy(deltaY, steps = 8) {
+  await page.mouse.move(args.width / 2, args.height / 2);
+  for (let i = 0; i < steps; i++) await page.mouse.wheel(0, deltaY / steps);
+}
+
+/* Harness-only framings, reached by driving those events.
+
+   A framing here is deliberately NOT a key in the page's VIEWS: every key in VIEWS
+   becomes a HUD button, so adding one would change what the page shows a visitor. This
+   is a diagnostic camera, not a feature.
+
+   The numbers are pixel drags and a wheel total, not angles, because that is the unit
+   the handlers speak — and the landing spot then depends on how far ORBIT's pole clamp
+   lets a drag carry. So each shot records the az/el/zoom/dir it actually resolved to
+   rather than asserting the numbers asked for. minZoom is the floor: 0.30 of the
+   whole-hull fit distance is as close as the page will let an outside driver get. */
+const CLOSEUPS = {
+  /* The port intake, looked at from just off the nose. front34 stands front-starboard;
+     dragging left turns theta onto the intake axis and the wheel to minZoom brings a
+     0.30-unit mouth up to a few hundred pixels — the smallest size at which a duct
+     depth can actually be judged. The target stays the hull's centre, so the mouth sits
+     off-axis rather than centred; that is fine here, because the point is to crop it. */
+  intake: { base: 'front34', dragX: -188, dragY: -61, deltaY: -926 },
+};
+
 /* Set the clock, the pose and the camera, then force one draw. freeze() first so the
    rAF loop cannot advance the clock between our setPose and our draw. */
-async function shoot(name, { clock, bank, dragUpPx = 0 }) {
+async function shoot(name, { clock, bank, dragUpPx = 0, aim = null }) {
   await page.evaluate(({ clock, bank, lamps }) => {
     window.RENDER.freeze();
     window.RENDER.setPose(bank === undefined ? { clock } : { clock, bank });
@@ -334,14 +374,11 @@ async function shoot(name, { clock, bank, dragUpPx = 0 }) {
     // Drag *up*: orbit.el += dy * rotSpeed and orbitDir reads phi - el, so a negative
     // dy pushes phi toward maxPhi — under the ship. All seven presets sit above the
     // horizon, so this is the only way to reach the framing the bleed lives in.
-    const cx = args.width / 2, cy = args.height / 2;
-    await page.mouse.move(cx, cy + dragUpPx / 2);
-    await page.mouse.down();
-    for (let i = 1; i <= 12; i++) {
-      await page.mouse.move(cx, cy + dragUpPx / 2 - (dragUpPx * i) / 12);
-      await page.evaluate(() => {});
-    }
-    await page.mouse.up();
+    await dragBy(0, -dragUpPx);
+  }
+  if (aim) {
+    await dragBy(aim.dragX, aim.dragY);
+    if (aim.deltaY) await wheelBy(aim.deltaY);
   }
 
   await page.evaluate(() => window.RENDER.draw());
@@ -372,7 +409,13 @@ async function shoot(name, { clock, bank, dragUpPx = 0 }) {
   });
   const orbit = await page.evaluate(() => window.RENDER.orbit());
   const removed = await page.evaluate(() => window.__lampsRemoved || []);
-  return { name, file, hash, dirY: +orbit.dir[1].toFixed(4), view: orbit.view, lampsRemoved: removed };
+  /* az/el/zoom travel with the shot: a harness framing is reached by drags, so the only
+     honest record of where the camera ended up is where it says it is. */
+  return {
+    name, file, hash, dirY: +orbit.dir[1].toFixed(4), view: orbit.view,
+    az: +orbit.az.toFixed(4), el: +orbit.el.toFixed(4), zoom: +orbit.zoom.toFixed(4),
+    lampsRemoved: removed,
+  };
 }
 
 /* Freeze and set the pose BEFORE any view is framed, not inside shoot().
@@ -396,6 +439,14 @@ const shots = [];
 const views = args.views || stats.views;
 await freezeAt(args.clock, args.bank);
 for (const v of views) {
+  const cu = CLOSEUPS[v];
+  if (cu) {
+    // A close-up starts from a real preset — its fit distance and up vector come from
+    // there — and then moves the camera from that framing with input events.
+    await page.evaluate(n => window.RENDER.setView(n), cu.base);
+    shots.push(await shoot(v, { clock: args.clock, aim: cu }));
+    continue;
+  }
   if (!stats.views.includes(v)) fail(`no such view "${v}"`, `available: ${stats.views.join(', ')}`);
   await page.evaluate(n => window.RENDER.setView(n), v);
   shots.push(await shoot(v, { clock: args.clock }));

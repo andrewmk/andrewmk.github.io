@@ -121,6 +121,45 @@ function roundedLoop(pts2, radius, seg = 3) {
   return out;
 }
 
+/* A closed loop resampled to n points by angle about its centroid.
+
+   Two convex loops written the same way round need one vertex each, or the quads strung
+   between them twist — and arc length will not supply that correspondence. A nacelle
+   ring spends its points on the corners of its section; a mouth loop spends its on the
+   four corners of a rounded rectangle. Angle is the coordinate both have, and on a
+   convex loop every ray from the centroid meets it exactly once. Both loops here start
+   at their lower-left corner, so measuring from each one's own first vertex already
+   puts the two in step and no phase search is needed.
+
+   The output always runs anticlockwise, whatever the input's winding was. Callers that
+   have to meet a loop built by negating x — which reverses winding — must mirror the
+   finished mesh and its winding together rather than feeding this a pre-mirrored loop. */
+function angularResample(loop, n) {
+  let cx = 0, cy = 0;
+  for (const p of loop) { cx += p.x; cy += p.y; }
+  cx /= loop.length; cy /= loop.length;
+  const hit = th => {
+    const dx = Math.cos(th), dy = Math.sin(th);
+    let best = Infinity, pt = null;
+    for (let i = 0; i < loop.length; i++) {
+      const a = loop[i], b = loop[(i + 1) % loop.length];
+      const ax = a.x - cx, ay = a.y - cy, ex = b.x - a.x, ey = b.y - a.y;
+      const den = dx * ey - dy * ex;
+      if (Math.abs(den) < 1e-12) continue;
+      const t = (ax * ey - ay * ex) / den, u = (ax * dy - ay * dx) / den;
+      if (t > 0 && u >= 0 && u <= 1 && t < best) { best = t; pt = [cx + dx * t, cy + dy * t]; }
+    }
+    return pt || [loop[0].x, loop[0].y];
+  };
+  const th0 = Math.atan2(loop[0].y - cy, loop[0].x - cx);
+  const out = [];
+  for (let k = 0; k < n; k++) {
+    const [x, y] = hit(th0 + (k / n) * Math.PI * 2);
+    out.push(new THREE.Vector3(x, y, loop[0].z));
+  }
+  return out;
+}
+
 /* ------------------------------------------------------- mesh spec / geometry ----
    A Spec gathers triangles, each tagged with one of six material slots. toGeometry()
    then splits vertices across creases (hard-surface shading) and emits one geometry
@@ -2048,48 +2087,143 @@ function buildEngine(side) {
   const g = part(nm, ship, new THREE.Vector3(side * 0.62, 0.05, -0.62));
   const allZ = ENG_TAB.map(r => r[0]).concat([-0.50, -0.30, 0.05, 0.55, 1.05, 1.52, 1.92, 2.22]).sort((a, b) => a - b);
   const spec = new Spec();
-  loft(spec, allZ.map(engRing).map(r => r.map(p => new THREE.Vector3(p.x * side, p.y, p.z))), {
+  const rings = allZ.map(engRing).map(r => r.map(p => new THREE.Vector3(p.x * side, p.y, p.z)));
+  const noseRing = rings[0];
+  loft(spec, rings, {
     matAt: (i, j, p0, p1) => {
       const zMid = (p0.z + p1.z) * 0.5, xMid = Math.abs((p0.x + p1.x) * 0.5);
       const yt = engT(zMid), yb = engB(zMid), xo = engXo(zMid);
-      if (zMid < -0.60) return MAT.MET;                      // intake lip
+      if (zMid < -0.60) return MAT.MET;                      // nose shoulder around the intake
       if (zMid > 2.30) return MAT.MET;                       // nozzle ring
       if (xMid > xo - 0.05 && zMid > 1.30 && p0.y < yt) return MAT.DARK;  // aft flank
       if (p0.y < yb + 0.06) return MAT.DARK;                 // belly
       if (xMid < 0.335) return MAT.DARK;                     // inboard face
       return MAT.HULL;
     },
-    capStart: { mat: MAT.DARK }, capEnd: { mat: MAT.MET }
+    /* No capStart. This ring used to be fanned shut with a flat DARK plate, and that
+       plate — 0.004 behind the intake lip — is what made the mouth read as a hole:
+       everything behind it was unreachable, duct and compressor alike. The intake
+       assembly below is what closes the opening now. */
+    capEnd: { mat: MAT.MET }
   });
   addMesh(g, spec, nm + '_Nacelle', { geom: { crease: 36 } });
 
-  // intake: metal rim ring flush with the nose of the block + dark duct behind it
-  const duct = new Spec();
-  const zf = -0.664, xi = 0.352, xo = 0.812, yt = 0.208, yb = -0.132;
-  const cxm = (xi + xo) / 2, cym = (yt + yb) / 2;
-  const lipOuter = roundedLoop([
-    [cxm - 0.150, cym - 0.128], [cxm + 0.150, cym - 0.128],
-    [cxm + 0.150, cym + 0.128], [cxm - 0.150, cym + 0.128],
-  ], 0.045, 2).map(([x, y]) => new THREE.Vector3(x * side, y, zf));
-  const lipInner = lipOuter.map(p => new THREE.Vector3(
-    cxm * side + (p.x - cxm * side) * 0.80, cym + (p.y - cym) * 0.80, zf));
-  const lipBack = lipInner.map(p => new THREE.Vector3(
-    cxm * side + (p.x - cxm * side) * 0.94, cym + (p.y - cym) * 0.94, -0.34));
-  loft(duct, [lipOuter, lipInner, lipBack], {
-    matAt: i => (i === 0 ? MAT.MET : MAT.DARK), capEnd: { mat: MAT.DARK }
-  });
-  addMesh(g, duct, nm + '_Intake', { geom: { crease: 40 } });
+  /* Intake. What stopped this reading as a duct you could look into was never the duct:
+     the nose ring above was capped, so the first surface behind the rim was a flat dark
+     plate spanning the whole opening. The nose is opened and this assembly fills the
+     hole it leaves — a face plate with a hole in it, a lip rolled forward off that hole,
+     an unsealed duct, and a fan face at the bottom of the duct.
 
-  // compressor face deeper in the duct
-  const comp = new Spec();
-  const cr = [];
-  for (let i = 0; i < 12; i++) {
-    const a = i / 12 * Math.PI * 2;
-    cr.push(new THREE.Vector3((cxm + Math.cos(a) * 0.075) * side, cym + Math.sin(a) * 0.075, -0.33));
+     Wound by hand and added solid:false. orientOutward picks a spec's winding from its
+     signed volume, and a duct is a cavity: its wall has to face the axis to be seen from
+     the mouth, which is the one surface here whose correct facing is not "outward".
+     Expanding cross(v1-v0, v2-v0) for a loft whose points run counter-clockwise gives
+     two rules —
+       facing.z  ~ -(r1 - r0):  a ring that grows along the step faces forward
+       facing.xy ~  (z1 - z0):  a ring that moves aft along the step faces outboard
+     so a cavity is lofted aft-to-forward and a proud surface forward-to-aft. Get one
+     backwards and the surface is simply culled, which looks like the old flat mouth.
+
+     Everything below is built in ONE frame — the starboard one, where those two rules
+     were derived — and mirrored once at the end. Not built per side: negating x is
+     orientation-reversing, so a loop written `x * side` comes out indexed in the opposite
+     direction to the mirrored nose ring it has to meet, and the band between them twists.
+     That is exactly what the first version of this did, and the measurement that caught it
+     is worth keeping: the port plate's normals averaged -0.53 forward against the
+     starboard's -0.72, and 3542 of its 3888 vertices were not the starboard's mirror. */
+  {
+    const N = noseRing.length;
+    const ik = new Spec();
+    const MOUTH = { cx: 0.582, cy: 0.038, ox: 0.150, oy: 0.128, ix: 0.120, iy: 0.102 };
+    const mouthLoop = (hx, hy, z) => angularResample(roundedLoop([
+      [MOUTH.cx - hx, MOUTH.cy - hy], [MOUTH.cx + hx, MOUTH.cy - hy],
+      [MOUTH.cx + hx, MOUTH.cy + hy], [MOUTH.cx - hx, MOUTH.cy + hy],
+    ], 0.045, 2).map(([x, y]) => new THREE.Vector3(x, y, z)), N);
+    /* Pull a loop toward its own centroid. The duct converges and the fan face is
+       concentric zones of one circle, and both are the same operation. */
+    const shrink = (loop, f) => {
+      let cx = 0, cy = 0;
+      for (const p of loop) { cx += p.x; cy += p.y; }
+      cx /= loop.length; cy /= loop.length;
+      return loop.map(p => new THREE.Vector3(cx + (p.x - cx) * f, cy + (p.y - cy) * f, p.z));
+    };
+    /* A circle inscribed in a loop: the same n points, each kept at its own angle from
+       the loop's centroid but moved out to radius r. Reusing the loop's angles instead of
+       minting new ones is what keeps a rect-to-circle band from twisting — a rounded
+       rectangle's points are not evenly spaced, so a freshly-parameterised circle would
+       meet them out of step. This is also the whole reason the fan reads as a fan: the
+       duct is a rounded rectangle, and the first attempt made every zone a scaled copy of
+       that rectangle, so the mouth ended in concentric rounded squares that read as a
+       badge rather than as a round fan face sitting in a duct. */
+    const ring = (loop, r, z) => {
+      let cx = 0, cy = 0;
+      for (const p of loop) { cx += p.x; cy += p.y; }
+      cx /= loop.length; cy /= loop.length;
+      return loop.map(p => {
+        const dx = p.x - cx, dy = p.y - cy, l = Math.hypot(dx, dy) || 1;
+        return new THREE.Vector3(cx + dx / l * r, cy + dy / l * r, z);
+      });
+    };
+    const lerpLoop = (a, b, s) => a.map((p, i) => new THREE.Vector3(
+      p.x + (b[i].x - p.x) * s, p.y + (b[i].y - p.y) * s, p.z));
+
+    const ZL = -0.666, ROLL = 0.016;   // where the lip's edges sit; how far it crowns
+    const outer = mouthLoop(MOUTH.ox, MOUTH.oy, ZL);
+    const inner = mouthLoop(MOUTH.ix, MOUTH.iy, ZL);
+
+    // Face plate: the block's nose ring in, the lip's outer edge out. The ring grows
+    // along the step and moves forward, so this faces forward and outboard — the skin
+    // around the hole, and the reason the opened nose does not show its inside.
+    loft(ik, [outer, engRing(allZ[0])], { mat: MAT.MET });
+
+    // The lip, rolled. Inner edge to outer edge so every band faces forward, with the
+    // crown ROLL ahead of both edges: that radius is what makes a rim catch a highlight
+    // instead of reading as a frame laid on the face.
+    const roll = [];
+    for (let k = 0; k <= 5; k++) {
+      const s = k / 5;
+      roll.push(lerpLoop(inner, outer, s)
+        .map(p => new THREE.Vector3(p.x, p.y, ZL - ROLL * Math.sin(Math.PI * s))));
+    }
+    loft(ik, roll, { mat: MAT.MET });
+
+    // Duct, aft to forward so its wall faces the axis. It converges slightly, so the
+    // wall's angle to the light changes along its length rather than reading as one flat
+    // dark field — the depth cue a capped mouth cannot have.
+    const duct = [[-0.400, 0.94], [-0.470, 0.958], [-0.560, 0.978], [ZL, 1.0]]
+      .map(([z, f]) => shrink(inner, f).map(p => new THREE.Vector3(p.x, p.y, z)));
+    loft(ik, duct, { mat: MAT.DARK });
+
+    /* Fan face at the bottom of the duct: a round face in the rectangular duct, built in
+       four bands at one point count. A value break survives downscaling and a shape does
+       not — at the framings that show the intake this face is ~20 px across, where
+       modelled blades would alias into moiré. Inner ring first every time, so each band
+       faces forward. The hub stands 0.020 proud of the face and is a quarter of the fan's
+       diameter, which is where a real one sits. */
+    const dr = duct[0];
+    const C = (r, z = -0.400) => ring(dr, r, z);
+    loft(ik, [C(0.088), dr], { mat: MAT.DARK });            // the duct's rear plate, round opening
+    loft(ik, [C(0.030), C(0.088)], { mat: MAT.MET });       // the fan face
+    loft(ik, [C(0.024), C(0.030)], { mat: MAT.DARK });      // the ring around the hub
+    loft(ik, [C(0.017, -0.420), C(0.024)], { mat: MAT.MET }); // the hub's wall
+    /* The hub's front disc. capFan winds a counter-clockwise ring to face aft, so the
+       loop is walked backwards here to face forward. */
+    const hF = C(0.017, -0.420), hub = [];
+    for (let k = hF.length - 1; k >= 0; k--) hub.push(ik.v(hF[k].x, hF[k].y, hF[k].z));
+    capFan(ik, hF, hub, { mat: MAT.MET });
+
+    /* The mirror. Negating x turns every normal inwards on its own, so the winding goes
+       with it — the same swap orientOutward makes, applied to the whole spec at once.
+       After this the port intake is the starboard one's exact mirror, normals included. */
+    if (side < 0) {
+      for (let i = 0; i < ik.pos.length; i += 3) ik.pos[i] = -ik.pos[i];
+      for (let t = 0; t < ik.idx.length; t += 3) {
+        const b = ik.idx[t + 1]; ik.idx[t + 1] = ik.idx[t + 2]; ik.idx[t + 2] = b;
+      }
+    }
+
+    addMesh(g, ik, nm + '_Intake', { solid: false, geom: { crease: 40 } });
   }
-  const cr2 = cr.map(q => new THREE.Vector3(q.x, q.y, -0.29));
-  loft(comp, [cr, cr2], { mat: MAT.MET, capStart: { mat: MAT.MET }, capEnd: { mat: MAT.MET } });
-  addMesh(g, comp, nm + '_Compressor', { geom: { crease: 40 } });
 
   // dorsal intake slot: metal rim with a dark mouth, readable from above
   const slot = new Spec();
