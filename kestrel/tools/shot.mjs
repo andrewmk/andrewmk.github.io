@@ -1,0 +1,392 @@
+#!/usr/bin/env node
+/* KESTREL-VII render harness.
+ *
+ * Screenshots the live scene headlessly so a change to the ship can be checked by
+ * looking at an image rather than by reasoning about the shader. The scene already
+ * exposes window.RENDER — freeze / setPose({clock}) / setView / draw / hideUI — and
+ * the navigation strobe runs off anim.clock rather than wall-clock time, so a shot
+ * taken at a named clock is the *same* frame every run. That determinism is the whole
+ * point: it is what makes a before/after comparison mean something.
+ *
+ * Usage:
+ *   node tools/shot.mjs                        # every view, plus a below-horizon shot
+ *   node tools/shot.mjs --views side,rear34
+ *   node tools/shot.mjs --clock 0.09           # strobe at its plateau
+ *   node tools/shot.mjs --out renders/after    # a second set to diff against
+ *   node tools/shot.mjs --bank 0.4             # mid-bank
+ *
+ * Rendering is hardware, always. Chromium silently falls back to SwiftShader unless the
+ * ANGLE backend is named explicitly, so the backend is a flag (--angle, default vulkan)
+ * and the resolved rasteriser is read back off the page and asserted: a software
+ * rasteriser aborts the run rather than producing slow, slightly different images that
+ * look like a scene regression. --allow-software exists for a machine with no GPU.
+ *
+ * Playwright is resolved in this order, so the repo stays dependency-free:
+ *   --playwright <root>  →  $KESTREL_PLAYWRIGHT  →  bare 'playwright'  →  'playwright-core'
+ * A root may be the package itself or a node_modules directory; bun's content-addressed
+ * store is searched too. Otherwise point at an existing install:
+ *   KESTREL_PLAYWRIGHT=/path/to/node_modules node tools/shot.mjs
+ */
+
+import { createServer } from 'node:http';
+import { createReadStream, readFileSync, readdirSync, statSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { extname, join, normalize, resolve, sep } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const HERE = resolve(fileURLToPath(new URL('.', import.meta.url)));
+const ROOT = resolve(HERE, '..');
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8', '.json': 'application/json',
+  '.md': 'text/markdown; charset=utf-8', '.png': 'image/png',
+  '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp',
+  '.svg': 'image/svg+xml', '.css': 'text/css',
+};
+
+/* ------------------------------------------------------------------ arguments --- */
+function parseArgs(argv) {
+  const a = {
+    views: null, clock: 0.35, bank: undefined, width: 1200, height: 900,
+    out: 'renders/out', port: 0, playwright: null, below: true, keepUI: false,
+    angle: 'vulkan', allowSoftware: false, lamps: 'on',
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    const next = () => argv[++i];
+    switch (arg) {
+      case '--views': a.views = next().split(',').map(s => s.trim()).filter(Boolean); break;
+      case '--clock': a.clock = Number(next()); break;
+      case '--bank': a.bank = Number(next()); break;
+      case '--width': a.width = Number(next()); break;
+      case '--height': a.height = Number(next()); break;
+      case '--out': a.out = next(); break;
+      case '--port': a.port = Number(next()); break;
+      case '--playwright': a.playwright = next(); break;
+      case '--angle': a.angle = next(); break;
+      case '--lamps': a.lamps = next(); break;
+      case '--allow-software': a.allowSoftware = true; break;
+      case '--no-below': a.below = false; break;
+      case '--keep-ui': a.keepUI = true; break;
+      case '--help': case '-h': printHelp(); process.exit(0);
+      default: fail(`unknown argument ${arg}`, 'run with --help');
+    }
+  }
+  if (!Number.isFinite(a.clock)) fail('--clock needs a number', '');
+  return a;
+}
+function printHelp() {
+  process.stdout.write(`shot.mjs — headless renders of the KESTREL-VII scene
+
+  --views <a,b,c>   named views to capture (default: all seven)
+  --clock <s>       animation clock for every shot, so runs are comparable (0.35)
+  --bank <t>        bank timeline position; omit for idle
+  --width / --height  render size (1200 x 900)
+  --out <dir>       where to write, relative to kestrel/ (renders/out)
+  --port <n>        static server port (0 = any free port)
+  --angle <backend> ANGLE backend: vulkan (default) | gl | d3d11 | metal
+  --lamps <on|off>  zero the nav PointLights at the same clock, so an on/off pair
+                    isolates the lamps' contribution from the exhaust pulse, which
+                    runs off the same clock and would otherwise ride along in a diff
+  --allow-software  accept a software rasteriser instead of aborting
+  --playwright <p>  path to a playwright install
+  --no-below        skip the below-horizon shot
+  --keep-ui         leave the HUD in frame
+`);
+}
+function fail(msg, hint) {
+  process.stderr.write(`shot.mjs: ${msg}${hint ? `\n  ${hint}` : ''}\n`);
+  process.exit(1);
+}
+
+/* ------------------------------------------------- playwright, resolved loosely --- */
+/* This repo has no package.json and stays that way, so playwright cannot be assumed
+   installed beside the file. ESM will not import a bare directory either, so a root
+   the caller supplies has to be walked down to a real entry file: the package itself,
+   `<root>/playwright`, `<root>/node_modules/playwright`, or bun's content-addressed
+   `.bun/playwright@<ver>/node_modules/playwright`. */
+function entryOf(dir) {
+  let pkg;
+  try { pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')); } catch (_) { return null; }
+  const ex = pkg.exports?.['.'] ?? pkg.exports;
+  const cands = [];
+  if (typeof ex === 'string') cands.push(ex);
+  else if (ex && typeof ex === 'object') {
+    for (const k of ['import', 'require', 'default']) if (typeof ex[k] === 'string') cands.push(ex[k]);
+  }
+  cands.push(pkg.module, pkg.main, 'index.mjs', 'index.js');
+  for (const c of cands) {
+    if (!c) continue;
+    const p = resolve(dir, c);
+    try { if (statSync(p).isFile()) return p; } catch (_) { /* next */ }
+  }
+  return null;
+}
+
+function packageDirsUnder(root) {
+  const out = [];
+  const isPkg = d => { try { return statSync(join(d, 'package.json')).isFile(); } catch (_) { return false; } };
+  if (isPkg(root)) out.push(root);
+  for (const sub of ['playwright', 'playwright-core', join('node_modules', 'playwright')]) {
+    const d = resolve(root, sub);
+    if (isPkg(d)) out.push(d);
+  }
+  let names = [];
+  try { names = readdirSync(resolve(root, '.bun')); } catch (_) { /* not a bun store */ }
+  for (const n of names) {
+    if (!/^playwright(@|\+|-)/.test(n)) continue;
+    const d = resolve(root, '.bun', n, 'node_modules', 'playwright');
+    if (isPkg(d)) out.push(d);
+  }
+  return out;
+}
+
+async function loadPlaywright(override) {
+  const roots = [override, process.env.KESTREL_PLAYWRIGHT].filter(Boolean);
+  const tried = [];
+  for (const root of roots) {
+    for (const dir of packageDirsUnder(root)) {
+      const entry = entryOf(dir);
+      if (!entry) { tried.push(`${dir} (no entry)`); continue; }
+      try { return { mod: await import(pathToFileURL(entry).href), from: entry }; }
+      catch (e) { tried.push(`${entry} (${e.code || e.message})`); }
+    }
+  }
+  for (const bare of ['playwright', 'playwright-core']) {
+    tried.push(bare);
+    try { return { mod: await import(bare), from: bare }; } catch (_) { /* next */ }
+  }
+  fail(
+    `cannot resolve playwright — tried:\n    ${tried.join('\n    ')}`,
+    'point at an install: KESTREL_PLAYWRIGHT=/path/to/node_modules node tools/shot.mjs',
+  );
+}
+
+/* --------------------------------------------------------------- static server --- */
+function serve(port) {
+  const server = createServer(async (req, res) => {
+    const rel = normalize(decodeURIComponent((req.url || '/').split('?')[0])).replace(/^([/\\])+/, '');
+    const path = resolve(join(ROOT, rel || 'build_fighter.html'));
+    // Refuse to serve anything above the kestrel root.
+    if (path !== ROOT && !path.startsWith(ROOT + sep)) {
+      res.writeHead(403).end('forbidden'); return;
+    }
+    try {
+      const s = await stat(path);
+      if (s.isDirectory()) { res.writeHead(404).end('not found'); return; }
+      res.writeHead(200, {
+        'content-type': MIME[extname(path).toLowerCase()] || 'application/octet-stream',
+        'content-length': s.size, 'cache-control': 'no-store',
+      });
+      createReadStream(path).pipe(res);
+    } catch (_) {
+      res.writeHead(404, { 'content-type': 'text/plain' }).end('not found');
+    }
+  });
+  return new Promise((res, rej) => {
+    server.once('error', rej);
+    server.listen(port, '127.0.0.1', () => res({ server, port: server.address().port }));
+  });
+}
+
+/* -------------------------------------------------------------- rasteriser check -- */
+/* Read back what the browser actually rasterises with. UNMASKED_RENDERER is the only
+   honest answer: the launch flags say what was *asked* for, and Chromium answers a
+   request it cannot honour by falling back to SwiftShader without a word. */
+const GLINFO = () => {
+  const c = document.createElement('canvas');
+  const gl = c.getContext('webgl2') || c.getContext('webgl');
+  if (!gl) return null;
+  const d = gl.getExtension('WEBGL_debug_renderer_info');
+  return {
+    vendor: d ? gl.getParameter(d.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR),
+    renderer: d ? gl.getParameter(d.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER),
+    webgl2: !!window.WebGL2RenderingContext,
+  };
+};
+const isSoftware = r => /swiftshader|llvmpipe|softpipe|swangle|software/i.test(`${r.vendor} ${r.renderer}`);
+
+function launchArgs(angle, allowSoftware) {
+  // --ignore-gpu-blocklist keeps the driver off Chromium's blocklist; without an
+  // explicit --use-angle the same driver resolves to SwiftShader anyway.
+  const base = [`--use-gl=angle`, `--use-angle=${angle}`, '--ignore-gpu-blocklist',
+    '--enable-gpu-rasterization', '--disable-lcd-text', '--hide-scrollbars'];
+  if (allowSoftware) base.push('--enable-unsafe-swiftshader');
+  return base;
+}
+
+/* ------------------------------------------------------------------------ main --- */
+const args = parseArgs(process.argv.slice(2));
+const { mod: pw, from: pwFrom } = await loadPlaywright(args.playwright);
+const chromium = pw.chromium || pw.default?.chromium;
+if (!chromium) fail('the resolved playwright package exposes no chromium', '');
+
+const browser = await chromium.launch({ headless: true, args: launchArgs(args.angle, args.allowSoftware) });
+
+// Probe on a blank page first: finding out after a 62k-triangle load that the run is
+// on SwiftShader wastes the load as well as the render.
+const probe = await browser.newPage();
+await probe.setContent('<canvas></canvas>');
+const gl = await probe.evaluate(GLINFO);
+await probe.close();
+if (!gl) fail('the browser exposed no WebGL context at all',
+  'check the driver and /dev/dri; try --angle gl');
+if (isSoftware(gl) && !args.allowSoftware) {
+  await browser.close();
+  // Suggest a backend that is not the one that just failed — "try --angle gl" while
+  // --angle gl was the failing argument is not a hint, it is a loop.
+  const ALTS = ['vulkan', 'gl', 'egl'].filter(b => b !== args.angle);
+  fail(
+    `rasteriser is software: ${gl.vendor} | ${gl.renderer}`,
+    `--angle ${args.angle} did not reach the GPU. Try ${ALTS.map(b => `--angle ${b}`).join(', ')}, ` +
+    `or --allow-software if this machine genuinely has none.`,
+  );
+}
+if (isSoftware(gl)) {
+  process.stderr.write(`shot.mjs: WARNING — rendering on software: ${gl.vendor} | ${gl.renderer}\n`);
+}
+
+const { server, port } = await serve(args.port);
+const outDir = resolve(ROOT, args.out);
+await mkdir(outDir, { recursive: true });
+
+const page = await browser.newPage({ viewport: { width: args.width, height: args.height } });
+const errors = [], warnings = [];
+page.on('console', m => {
+  const t = m.type();
+  if (t === 'error') errors.push(m.text());
+  else if (t === 'warning') warnings.push(m.text());
+});
+page.on('pageerror', e => errors.push(String(e && e.message || e)));
+
+const url = `http://127.0.0.1:${port}/build_fighter.html`;
+await page.goto(url, { waitUntil: 'load' });
+
+// The scene builds ~62k triangles of geometry and bakes a PMREM environment before it
+// announces itself; wait on its own flag rather than a guessed timeout.
+await page.waitForFunction(() => window.RENDER && window.RENDER.ready === true, null, {
+  timeout: 60_000,
+}).catch(() => fail('window.RENDER never became ready', 'open the page by hand and read the console'));
+
+const stats = await page.evaluate(() => window.RENDER.stats());
+if (!args.keepUI) await page.evaluate(() => window.RENDER.hideUI());
+await page.evaluate(({ w, h }) => window.RENDER.setSize(w, h), { w: args.width, h: args.height });
+
+/* Set the clock, the pose and the camera, then force one draw. freeze() first so the
+   rAF loop cannot advance the clock between our setPose and our draw. */
+async function shoot(name, { clock, bank, dragUpPx = 0 }) {
+  await page.evaluate(({ clock, bank, lamps }) => {
+    window.RENDER.freeze();
+    window.RENDER.setPose(bank === undefined ? { clock } : { clock, bank });
+    /* Isolating the lamps at a fixed clock. setPose just recomputed every light
+       intensity from the clock, including the exhaust pulse, so a second shot at a
+       different clock cannot separate the two — this removes the nav wash and nothing
+       else, which is the only way an on/off pair means "the lamps did this". Found by
+       colour because window.RENDER does not expose the nav lamps: the exhaust lights
+       are cyan and are deliberately left alone.
+
+       Detached, not zeroed. frame() calls applyPose on every rAF tick whether or not
+       the clock is frozen — freeze() only stops the clock advancing — so a light left
+       in the scene gets its intensity restored to NAV_LIGHT * strobe before the
+       screenshot is taken, and the pair comes out pixel-identical. A detached light
+       keeps taking that assignment harmlessly and is simply not in the render. */
+    if (lamps === 'off') {
+      /* Collect, then remove. removeFromParent splices the parent's children array,
+         and traverse walks that same array by index — detaching mid-walk skips the
+         sibling that moved into the slot and then reads undefined. */
+      const doomed = [];
+      window.RENDER.scene.traverse(o => {
+        const h = o.isPointLight ? o.color.getHex() : 0;
+        if (h === 0x2bff62 || h === 0xff2a16) doomed.push(o);
+      });
+      for (const o of doomed) o.removeFromParent();
+      window.__lampsRemoved = doomed.map(o => o.color.getHex().toString(16));
+    }
+  }, { clock, bank: args.bank, lamps: args.lamps });
+
+  if (dragUpPx) {
+    // Drag *up*: orbit.el += dy * rotSpeed and orbitDir reads phi - el, so a negative
+    // dy pushes phi toward maxPhi — under the ship. All seven presets sit above the
+    // horizon, so this is the only way to reach the framing the bleed lives in.
+    const cx = args.width / 2, cy = args.height / 2;
+    await page.mouse.move(cx, cy + dragUpPx / 2);
+    await page.mouse.down();
+    for (let i = 1; i <= 12; i++) {
+      await page.mouse.move(cx, cy + dragUpPx / 2 - (dragUpPx * i) / 12);
+      await page.evaluate(() => {});
+    }
+    await page.mouse.up();
+  }
+
+  await page.evaluate(() => window.RENDER.draw());
+  // Two frames of settle: the composite pass reads the scene target, and the textures
+  // finish uploading asynchronously.
+  await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+
+  const file = join(outDir, `${name}.png`);
+  await page.locator('#view').screenshot({ path: file });
+  const orbit = await page.evaluate(() => window.RENDER.orbit());
+  const removed = await page.evaluate(() => window.__lampsRemoved || []);
+  return { name, file, dirY: +orbit.dir[1].toFixed(4), view: orbit.view, lampsRemoved: removed };
+}
+
+const shots = [];
+const views = args.views || stats.views;
+for (const v of views) {
+  if (!stats.views.includes(v)) fail(`no such view "${v}"`, `available: ${stats.views.join(', ')}`);
+  await page.evaluate(n => window.RENDER.setView(n), v);
+  shots.push(await shoot(v, { clock: args.clock }));
+}
+
+if (args.below) {
+  // Reach below the horizon, then re-frame from there. iterated because the exact
+  // pixel count depends on the view's own polar angle and on clampOrbit's reach.
+  await page.evaluate(() => window.RENDER.setView('side'));
+  let reached = null;
+  for (const px of [520, 260, 260, 260]) {
+    const before = await page.evaluate(() => window.RENDER.orbit());
+    if (before.dir[1] < -0.15) { reached = before; break; }
+    const cx = args.width / 2, cy = args.height / 2;
+    await page.mouse.move(cx, cy + px / 2);
+    await page.mouse.down();
+    for (let i = 1; i <= 10; i++) await page.mouse.move(cx, cy + px / 2 - (px * i) / 10);
+    await page.mouse.up();
+    const after = await page.evaluate(() => window.RENDER.orbit());
+    if (after.dir[1] < -0.15) { reached = after; break; }
+  }
+  if (reached) {
+    shots.push(await shoot('below_horizon', { clock: args.clock }));
+    shots[shots.length - 1].reached = reached;
+  } else {
+    warnings.push('could not drag the camera below the horizon — the bleed framing was not captured');
+  }
+}
+
+await writeFile(join(outDir, 'manifest.json'), JSON.stringify({
+  takenAt: new Date().toISOString(), url, clock: args.clock, bank: args.bank ?? null,
+  size: { width: args.width, height: args.height },
+  playwright: pwFrom, gl, angle: args.angle, lamps: args.lamps,
+  triangles: stats.triangles, materials: stats.materials,
+  shots, errors, warnings,
+}, null, 2));
+
+await browser.close();
+server.close();
+
+process.stdout.write(`\n${gl.renderer}\n`);
+process.stdout.write(`${shots.length} shots → ${outDir}\n`);
+for (const s of shots) {
+  process.stdout.write(`  ${s.name.padEnd(16)} dir.y=${String(s.dirY).padStart(7)}  ${s.file}\n`);
+}
+if (errors.length) {
+  process.stdout.write(`\n${errors.length} console/page errors:\n`);
+  for (const e of errors.slice(0, 12)) process.stdout.write(`  ! ${e}\n`);
+} else {
+  process.stdout.write('\nno console errors\n');
+}
+if (warnings.length) {
+  process.stdout.write(`\n${warnings.length} warnings:\n`);
+  for (const w of warnings.slice(0, 8)) process.stdout.write(`  ~ ${w}\n`);
+}
