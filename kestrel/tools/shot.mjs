@@ -270,6 +270,30 @@ await page.waitForFunction(() => window.RENDER && window.RENDER.ready === true, 
   timeout: 60_000,
 }).catch(() => fail('window.RENDER never became ready', 'open the page by hand and read the console'));
 
+/* RENDER.ready means the script has run, not that it has finished. Every map is loaded
+   by an asynchronous TextureLoader with no barrier, so a shot taken here can catch the
+   hull with some of its skin, grime and stencils applied and some not — and two runs of
+   identical code then differ by up to 165/255 in a pixel, which is larger than most of
+   the effects this harness exists to measure. Wait for the texture count to stop moving
+   instead of guessing a delay: that is the actual condition, and it costs nothing on a
+   warm cache. */
+async function waitSettled(label, get, { polls = 12, stableFor = 4, timeoutMs = 20_000 } = {}) {
+  let last = null, steady = 0;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const v = await page.evaluate(get);
+    if (v === last) { if (++steady >= stableFor) return v; }
+    else { last = v; steady = 0; }
+    await page.waitForTimeout(100);
+  }
+  warnings.push(`${label} never settled at ${last}; shots may not be comparable`);
+  return last;
+}
+const settledTextures = await waitSettled('textures',
+  () => window.RENDER.renderer.info.memory.textures);
+const settledPrograms = await waitSettled('programs',
+  () => window.RENDER.renderer.info.programs.length);
+
 const stats = await page.evaluate(() => window.RENDER.stats());
 if (!args.keepUI) await page.evaluate(() => window.RENDER.hideUI());
 await page.evaluate(({ w, h }) => window.RENDER.setSize(w, h), { w: args.width, h: args.height });
@@ -368,6 +392,7 @@ await writeFile(join(outDir, 'manifest.json'), JSON.stringify({
   takenAt: new Date().toISOString(), url, clock: args.clock, bank: args.bank ?? null,
   size: { width: args.width, height: args.height },
   playwright: pwFrom, gl, angle: args.angle, lamps: args.lamps,
+  settledTextures, settledPrograms,
   triangles: stats.triangles, materials: stats.materials,
   shots, errors, warnings,
 }, null, 2));

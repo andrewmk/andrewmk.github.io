@@ -1290,6 +1290,124 @@ weather(FastMat, 17.3, {
   grime: 0.24, dust: 0.16, rust: 0.16,
 });
 
+/* ---------------------------------------------------------- navigation wash --------
+   The wingtip lamps used to be two THREE.PointLights. A point light has no notion of
+   occlusion, so each one also reached the underside of the wing it is mounted on. The
+   lamp sits 0.082 above the top skin at the tip and the wing runs another 0.188 outboard
+   of it, so a cable conduit or sensor blister hanging below the span — normal pointing
+   outboard and down — is close enough to the tip that the light reaches it at dotNL
+   0.32-0.43, comfortably inside the 1.5 cutoff. Raycasting every surface the lamps can
+   reach, from below the ship where the leak is visible: all twelve have the wing's own
+   top skin between them and the lamp. It is missing occlusion, not a lamp wired to the
+   wrong side of the airframe.
+
+   Shadow maps would be the honest fix and they are not available here. Turning on
+   renderer.shadowMap makes every material in this scene fail to compile — the weathering
+   and flex passes inject GLSL through onBeforeCompile and the shadowmap chunks do not
+   survive it — so the frame renders black and does not recover when it is switched back
+   off. Light layers are no help either: three.js tests a light's layers against the
+   camera rather than against candidate receivers, so moving a lamp to another layer
+   removes it from the whole ship, measured rather than assumed.
+
+   So the wash is computed here instead, in the same injected fragment stage as the
+   weathering, from a uniform per lamp. That buys the one thing a point light could not
+   express: the airframe is opaque, so a surface on the far side of the wing takes none
+   of the lamp. The gate compares the surface's ship-space normal against the normal of
+   the skin the lamp is actually mounted on — navFixture already derives that one from
+   wingSurf — which is a statement about the fixture rather than a tuned threshold, and
+   it stays correct when the ship rolls, because both sides of the comparison are in ship
+   space and not in world space.
+
+   The falloff reproduces three.js's point-light window — inverse decay squared times a
+   squared cutoff window — and the term is multiplied by albedo like any other diffuse
+   light, so it reads the same as the lamps it replaces at the same intensity. */
+const navUniforms = {
+  uNavPosA: { value: new THREE.Vector3() },
+  uNavPosB: { value: new THREE.Vector3() },
+  uNavColA: { value: new THREE.Color(0xff2a16) },   // port, red
+  uNavColB: { value: new THREE.Color(0x2bff62) },   // starboard, green
+  uNavUpA:  { value: new THREE.Vector3(0, 1, 0) },
+  uNavUpB:  { value: new THREE.Vector3(0, 1, 0) },
+  uNavI:    { value: 0 },
+  uNavCutoff: { value: 1.5 },
+  uNavDecay:  { value: 2.0 },
+};
+// Multiplier on NAV_LIGHT, so the strobe envelope in navStrobe() is untouched and the
+// wash is retuned here alone.
+const NAV_WASH_GAIN = 8;
+
+/* Materials are decorated by more than one pass: weather() owns the opaque PBR slots,
+   the stencil slots carry their own flex hook, and the wash has to reach every one of
+   them. Assigning onBeforeCompile would let the last caller win, so hooks compose by
+   wrapping whatever the previous caller left. The wash deliberately anchors on chunks
+   neither of them touches, because a replaced #include is consumed and a second caller
+   would silently find nothing to replace — that failure is invisible at runtime. */
+function withShader(mat, fn) {
+  const prev = mat.onBeforeCompile;
+  mat.onBeforeCompile = (sh, renderer) => { if (prev) prev(sh, renderer); fn(sh, mat); };
+  const prevKey = mat.customProgramCacheKey;
+  mat.customProgramCacheKey = () => (prevKey ? prevKey() : '') + '|navwash';
+  return mat;
+}
+
+const NAV_GLSL = `
+vec3 navWashTerm(vec3 lampShip, vec3 col, vec3 up, vec3 fragView, vec3 gateN, vec3 shadeN, vec3 albedo) {
+  vec3 lampView = (viewMatrix * vec4(lampShip, 1.0)).xyz;
+  vec3 toLamp = lampView - fragView;
+  float d = length(toLamp);
+  toLamp /= max(d, 1e-5);
+  // The airframe is opaque: only a surface facing the same way as the skin this lamp is
+  // mounted on receives any of it.
+  float gate = step(0.0, dot(gateN, up));
+  float win = clamp(1.0 - pow4(d / uNavCutoff), 0.0, 1.0);
+  float att = win * win / max(pow(d, uNavDecay), 0.01);
+  float nl = max(0.0, dot(shadeN, toLamp));
+  return col * uNavI * att * nl * gate * albedo;
+}
+`;
+
+function navWash(mat) {
+  return withShader(mat, (sh) => {
+    Object.assign(sh.uniforms, navUniforms);
+    /* The `normal` attribute is in ship space: attachDetail bakes only a translation out
+       of the geometry, so no rotation ever reaches it, and it is therefore comparable to
+       the lamp's own skin normal without transforming either side. */
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <logdepthbuf_pars_vertex>',
+        '#include <logdepthbuf_pars_vertex>\nvarying vec3 vShipN;')
+      .replace('#include <project_vertex>', 'vShipN = normal;\n#include <project_vertex>');
+    // Declared after <common>, since pow4 comes from it. Anchored on a chunk neither
+    // weather() nor the flex hooks touch: a replaced #include is consumed, so sharing an
+    // anchor would silently drop one caller's injection and surface only as a shader
+    // compile error some distance from the cause.
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <dithering_pars_fragment>', `#include <dithering_pars_fragment>
+varying vec3 vShipN;
+uniform vec3 uNavPosA, uNavPosB, uNavColA, uNavColB, uNavUpA, uNavUpB;
+uniform float uNavI, uNavCutoff, uNavDecay;
+${NAV_GLSL}`)
+      .replace('#include <opaque_fragment>', `
+  /* Added to outgoingLight, not to totalDiffuse: three.js folds totalDiffuse into
+     outgoingLight before <opaque_fragment> runs, so a term written there is silently
+     discarded — it compiles, links, and does nothing at all. */
+  {
+    vec3 fragView = -vViewPosition;
+    vec3 gateN = normalize(vShipN);
+    outgoingLight += navWashTerm(uNavPosA, uNavColA, uNavUpA, fragView, gateN, normal, diffuseColor.rgb);
+    outgoingLight += navWashTerm(uNavPosB, uNavColB, uNavUpB, fragView, gateN, normal, diffuseColor.rgb);
+  }
+#include <opaque_fragment>`);
+  });
+}
+
+/* Every opaque slot takes the wash, stencils included — they sit on the wings and were
+   among the surfaces the point lights reached. Skipped: the two lens materials, which
+   are the lamps themselves; GlowMat, additive and black-based, where a diffuse term is
+   meaningless; and GlassMat, the canopy, which is nowhere near a wingtip at a 1.5
+   cutoff and would only add a program variant. */
+const NAV_WASH_SKIP = new Set([NavRedMat, NavGreenMat, GlowMat, GlassMat]);
+for (const m of MATS) if (!NAV_WASH_SKIP.has(m)) navWash(m);
+
 
 /* ------------------------------------------------------------------ ship parts ---- */
 const ship = new THREE.Group(); ship.name = 'Ship';
@@ -1703,11 +1821,11 @@ function navFixture(spec, side, x, t, lensMat) {
   loft(spec, [ring(lensAxis, 0.038, 0.026), ring(lensAxis, 0.037, 0.037), ring(lensAxis, 0.032, 0.046),
     ring(lensAxis, 0.022, 0.053), ring(lensAxis, 0.008, 0.057)],
     { mat: lensMat, capEnd: { mat: lensMat } });
-  return p.clone().addScaledVector(lensAxis, 0.055);
+  return { pos: p.clone().addScaledVector(lensAxis, 0.055), up: n.clone() };
 }
 
 const wingGroups = {};
-const navLamps = [];   // { light, shipX, rest } — filled by buildWing, driven by applyPose
+const navLamps = [];   // { marker, group, shipX, rest, up, colour, index } — filled by buildWing, driven by applyPose
 function buildWing(side) {
   const nm = side > 0 ? 'Wing_R' : 'Wing_L';
   const g = part(nm, ship, new THREE.Vector3(side * W.x0, wingY(W.x0), wingLe(W.x0)));
@@ -1781,24 +1899,34 @@ function buildWing(side) {
 
   // tip navigation lamp — red to port, green to starboard
   const nav = new Spec();
-  const lampAt = navFixture(nav, side, W.x1 - 0.115, 0.215,
+  const fixture = navFixture(nav, side, W.x1 - 0.115, 0.215,
     side > 0 ? MAT.NAV_G : MAT.NAV_R);
   addMesh(g, nav, nm + '_NavLamp', { geom: { crease: 40 } });
 
   /* The lens alone would only glow. A real strobe throws light: for the few frames
      it is struck it washes the wingtip and the leading edge around it in its own
      colour, and that wash is what sells it as a light rather than as a bright patch
-     of paint. The lamp rides the wing, so it is carried along by the same spanwise
-     bend the lens takes in the vertex shader — otherwise it would drift off the tip
-     as the wing loaded up and light skin it should no longer be over. */
-  const navLight = new THREE.PointLight(side > 0 ? 0x2bff62 : 0xff2a16, 0, 1.5, 2.0);
-  navLight.position.copy(lampAt);
-  g.add(navLight);
+     of paint. The wash itself is a shader term now (see navWash above), so all the lamp
+     needs is a position the shader can read — and it still has to ride the wing, or it
+     would drift off the tip as the wing loaded up and lit skin it should no longer be
+     over. A marker parented to the wing group at the fixture's own local offset, carried
+     along by the same spanwise bend the lens takes in the vertex shader, and read back
+     in world space every frame so a banked ship lands it in the right place too. */
+  const navMarker = new THREE.Object3D();
+  navMarker.position.copy(fixture.pos);
+  g.add(navMarker);
   /* `rest` is recorded here rather than captured on the first applyPose. bakePivot has
      not run yet, so this is the ship-space height; the offset bakePivot applies to the
-     light is the same one it applies to the geometry, so the two stay consistent and
+     marker is the same one it applies to the geometry, so the two stay consistent and
      nothing depends on which frame happens to run first. */
-  navLamps.push({ light: navLight, shipX: side * (W.x1 - 0.115), rest: navLight.position.y - g.userData.pivot.y });
+  navLamps.push({
+    marker: navMarker, group: g,
+    shipX: side * (W.x1 - 0.115),
+    rest: fixture.pos.y - g.userData.pivot.y,
+    up: fixture.up,
+    colour: new THREE.Color(side > 0 ? 0x2bff62 : 0xff2a16),
+    index: side > 0 ? 1 : 0,
+  });
 
   // under-wing hardpoints
   const hp = new Spec();
@@ -3438,7 +3566,7 @@ function applyPose(p) {
      a still, and half the renders would catch the lamp dark.
 
      This runs *after* uFlex is set, deliberately. The lens is bent by the vertex
-     shader, which reads the uniform as of this frame; a light updated up above would
+     shader, which reads the uniform as of this frame; a wash placed up above would
      carry last frame's bend and sit a frame out of step with the lens it belongs to.
      Invisible at rest, but the wing is moving every frame, so the wash would lag the
      fixture it is supposed to be coming from. */
@@ -3446,9 +3574,14 @@ function applyPose(p) {
   const lensGlow = NAV_FLOOR + NAV_PEAK * strobe;
   NavRedMat.emissiveIntensity = lensGlow;
   NavGreenMat.emissiveIntensity = lensGlow;
+  navUniforms.uNavI.value = NAV_LIGHT * strobe * NAV_WASH_GAIN;
   for (const l of navLamps) {
-    l.light.position.y = l.rest + uFlex.value * flexBendJS(l.shipX);
-    l.light.intensity = NAV_LIGHT * strobe;
+    l.marker.position.y = l.rest + uFlex.value * flexBendJS(l.shipX);
+    // getWorldPosition refreshes the marker's own world matrix, so a control surface
+    // deflected a moment ago is accounted for without a second traverse.
+    l.marker.getWorldPosition(l.index ? navUniforms.uNavPosB.value : navUniforms.uNavPosA.value);
+    navUniforms[l.index ? 'uNavColB' : 'uNavColA'].value.copy(l.colour);
+    navUniforms[l.index ? 'uNavUpB' : 'uNavUpA'].value.copy(l.up);
   }
 
   for (const ex of exhausts) {
