@@ -51,7 +51,7 @@ function parseArgs(argv) {
   const a = {
     views: null, clock: 0.35, bank: undefined, width: 1200, height: 900,
     out: 'renders/out', port: 0, playwright: null, below: true, keepUI: false,
-    angle: 'vulkan', allowSoftware: false, lamps: 'on',
+    angle: 'vulkan', allowSoftware: false, lamps: 'on', winding: true,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -67,6 +67,7 @@ function parseArgs(argv) {
       case '--playwright': a.playwright = next(); break;
       case '--angle': a.angle = next(); break;
       case '--lamps': a.lamps = next(); break;
+      case '--no-winding': a.winding = false; break;
       case '--allow-software': a.allowSoftware = true; break;
       case '--no-below': a.below = false; break;
       case '--keep-ui': a.keepUI = true; break;
@@ -95,6 +96,7 @@ function printHelp() {
   --allow-software  accept a software rasteriser instead of aborting
   --playwright <p>  path to a playwright install
   --no-below        skip the below-horizon shot
+  --no-winding      skip the winding audit (it runs after the shots by default)
   --keep-ui         leave the HUD in frame
 `);
 }
@@ -476,13 +478,66 @@ if (args.below) {
   }
 }
 
+/* ---------------------------------------------------------------- winding audit ---
+   A closed mesh wound consistently has every directed edge (a->b) matched by exactly one
+   (b->a); two faces crossing a shared edge the same way round is an inverted patch, and
+   culling then eats one of them. Only closed meshes are judged — an open surface has
+   boundary edges by construction — but open meshes are counted, so one that quietly stops
+   being closed is visible. Positions are bucketed because toGeometry splits vertices at
+   creases by design. The contract being guarded is kestrel/geometry.md. */
+async function auditWinding() {
+  return page.evaluate(() => {
+    const BUCKET = 1e5;
+    const out = [];
+    window.RENDER.scene.traverse(o => {
+      if (!o.isMesh || !o.geometry) return;
+      const g = o.geometry, P = g.attributes.position, I = g.index;
+      const n = I ? I.count : P.count;
+      if (!n || n % 3) return;
+      const key = i => `${Math.round(P.getX(i) * BUCKET)},${Math.round(P.getY(i) * BUCKET)},${Math.round(P.getZ(i) * BUCKET)}`;
+      const dir = new Map(), undir = new Map();
+      for (let t = 0; t < n; t += 3) {
+        const vs = [0, 1, 2].map(k => key(I ? I.getX(t + k) : t + k));
+        for (let k = 0; k < 3; k++) {
+          const u = vs[k], v = vs[(k + 1) % 3];
+          if (u === v) continue;
+          const dk = `${u}>${v}`;
+          dir.set(dk, (dir.get(dk) || 0) + 1);
+          const uk = u < v ? `${u}|${v}` : `${v}|${u}`;
+          undir.set(uk, (undir.get(uk) || 0) + 1);
+        }
+      }
+      let boundary = 0, clash = 0;
+      for (const [uk, uses] of undir) {
+        if (uses === 1) { boundary++; continue; }
+        const [u, v] = uk.split('|');
+        // every use running one way means the faces across that edge disagree
+        if ((dir.get(`${u}>${v}`) || 0) === uses || (dir.get(`${v}>${u}`) || 0) === uses) clash++;
+      }
+      out.push({ name: o.name || (o.parent && o.parent.name) || '?', tris: n / 3, boundary, clash });
+    });
+    return out;
+  });
+}
+
+let winding = null;
+if (args.winding) {
+  const rows = await auditWinding();
+  const closed = rows.filter(r => r.boundary === 0);
+  winding = {
+    meshes: rows.length, closed: closed.length,
+    open: rows.length - closed.length,
+    offenders: closed.filter(r => r.clash > 0),
+  };
+}
+
 await writeFile(join(outDir, 'manifest.json'), JSON.stringify({
   takenAt: new Date().toISOString(), url, clock: args.clock, bank: args.bank ?? null,
   size: { width: args.width, height: args.height },
   playwright: pwFrom, gl, angle: args.angle, lamps: args.lamps,
   settledTextures, settledPrograms,
   triangles: stats.triangles, materials: stats.materials,
-  shots, errors, warnings,
+  shots, winding, errors, warnings,
 }, null, 2));
 
 await browser.close();
@@ -499,7 +554,25 @@ if (errors.length) {
 } else {
   process.stdout.write('\nno console errors\n');
 }
+if (winding) {
+  const bad = winding.offenders;
+  if (bad.length) {
+    process.stdout.write(`\nWINDING: ${bad.length} of ${winding.closed} closed meshes carry inverted patches\n`);
+    for (const r of bad.sort((a, b) => b.clash - a.clash).slice(0, 12)) {
+      process.stdout.write(`  ! ${r.name.padEnd(30)} ${String(r.tris).padStart(5)} tris, ${r.clash} same-direction edges\n`);
+    }
+    process.stdout.write('  Two faces crossing a shared edge the same way round: one of them is culled,\n'
+      + '  and the surface it belongs to reads as a hole. Winding is settled by loft() and\n'
+      + '  capFan(); see the winding audit in this file for the rules.\n');
+  } else {
+    process.stdout.write(`\nwinding: ${winding.closed} closed meshes, no inverted patches (${winding.open} open surfaces not judged)\n`);
+  }
+}
 if (warnings.length) {
   process.stdout.write(`\n${warnings.length} warnings:\n`);
   for (const w of warnings.slice(0, 8)) process.stdout.write(`  ~ ${w}\n`);
 }
+
+/* Last, and only after everything else has been printed: the shots and the diagnostics are
+   still worth having on a failed run. The renders stay on disk either way. */
+if (winding && winding.offenders.length) process.exit(1);

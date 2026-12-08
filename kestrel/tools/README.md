@@ -17,11 +17,13 @@ node tools/shot.mjs --views side,rear34   # a subset
 node tools/shot.mjs --clock 0.03          # strobe at its plateau
 node tools/shot.mjs --out renders/after   # a second set to diff against
 node tools/shot.mjs --bank 0.4            # mid-bank
+node tools/shot.mjs --no-winding          # renders only, skip the audit
 node tools/shot.mjs --help
 ```
 
 Writes `<out>/<view>.png` plus a `manifest.json` carrying the clock, the resolved camera
-direction, a hash of the canvas pixels, the rasteriser, and any console or page errors.
+direction, a hash of the canvas pixels, the rasteriser, the winding audit, and any console
+or page errors. Exits 1 if the audit finds an inverted patch.
 
 ### Why the pose is set before the camera is framed
 
@@ -115,3 +117,22 @@ asserting the numbers asked for. Compare two runs by those fields, not by the on
 The target stays the hull's centre, so the mouth sits off-axis rather than centred. That is fine for
 a diagnostic, because the point is to crop it: render at `--width 3840 --height 2880` and crop, which
 is how the intake defect was found and how the fix was measured.
+
+### The winding audit
+
+Every run ends by walking the scene and checking each **closed** mesh: a mesh wound consistently
+has every directed edge `(a→b)` matched by exactly one `(b→a)`, so a mesh where two faces cross a
+shared edge the same way round carries an inverted patch, and back-face culling then eats one of
+those faces. The run exits 1.
+
+This exists because of a defect nothing else could have caught. `capFan` wound both ends of a loft
+with one index order, which cannot face both ends out, so one end of every capped solid was
+inside-out — and the safety net meant to settle winding, `orientOutward`, reasons from a signed
+volume, which over an inconsistently-wound solid is a near-cancellation whose sign depends on where
+the part sits in world space. The forward bulkhead of both gun pods stayed culled at once. The
+geometry was well-formed, the materials were fine, the shader was not involved, and a render was the
+only thing that showed it. Reintroducing the bug flags 21 of 37 closed meshes, both pods among them.
+
+**Only closed meshes are judged.** A decal, a duct, or the uncapped gun barrels has boundary edges
+by construction, and on an open surface no edge count can say which way is out. Those are counted
+and reported rather than dropped, so a mesh that quietly stops being closed is visible.
