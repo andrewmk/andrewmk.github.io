@@ -213,16 +213,32 @@ function loft(spec, rings, opt = {}) {
     const m = opt.matAt ? opt.matAt(i, j, rings[i][j], rings[i + 1][j]) : (opt.mat || 0);
     spec.quad(rows[i][j], rows[i][j2], rows[i + 1][j2], rows[i + 1][j], m);
   }
-  if (opt.capStart) capFan(spec, rings[0], rows[0], opt.capStart);
-  if (opt.capEnd) capFan(spec, rings[M - 1], rows[M - 1], opt.capEnd);
+  if (opt.capStart) capFan(spec, rings[0], rows[0], opt.capStart, true);
+  if (opt.capEnd) capFan(spec, rings[M - 1], rows[M - 1], opt.capEnd, false);
   return spec;
 }
-function capFan(spec, ring, verts, opt) {
+/** Fan a loft's end ring shut. `startCap` says which end, because the two ends need opposite
+    windings — one index order cannot face both of them out, and the end fan is the one that
+    already agrees with the walls. Do not drop the argument: getting it wrong culls a surface
+    and looks like a hole, not like a bug. Derivation in kestrel/geometry.md. */
+function capFan(spec, ring, verts, opt, startCap) {
   let cx = 0, cy = 0, cz = 0;
   for (const p of ring) { cx += p.x; cy += p.y; cz += p.z; }
   cx /= ring.length; cy /= ring.length; cz /= ring.length;
   const c = spec.v(cx, cy, cz);
-  for (let j = 0; j < ring.length; j++) spec.tri(c, verts[j], verts[(j + 1) % ring.length], opt.mat || 0);
+  for (let j = 0; j < ring.length; j++) {
+    const j2 = (j + 1) % ring.length;
+    if (startCap) spec.tri(c, verts[j2], verts[j], opt.mat || 0);
+    else spec.tri(c, verts[j], verts[j2], opt.mat || 0);
+  }
+}
+
+/** Cap a free-standing loop facing forward. `loft` picks a cap's winding from which end of
+    the loft it closes, and nothing tells capFan that here — it winds a counter-clockwise
+    ring to face aft — so the loop is walked backwards first. */
+function capForward(spec, loop, mat) {
+  const rev = loop.slice().reverse();
+  capFan(spec, rev, rev.map(p => spec.v(p.x, p.y, p.z)), { mat }, false);
 }
 
 /** Thickness distribution along the chord of a fin: 0 at the leading edge, 1 at the
@@ -2237,12 +2253,6 @@ function buildEngine(side) {
       }
       return out;
     };
-    /* capFan winds a counter-clockwise ring to face aft, so anything that has to be seen
-       from the front is walked backwards first. */
-    const capForward = (spec, loop, mat) => {
-      const rev = loop.slice().reverse();
-      capFan(spec, rev, rev.map(p => spec.v(p.x, p.y, p.z)), { mat });
-    };
 
     // The duct's rear plate: everything outside the fan's opening, closed. 0.096 is the
     // rear ring's inscribed radius, so this is the widest the fan can be and still sit
@@ -2401,9 +2411,11 @@ function buildEngine(side) {
           vanes.quad(rows[i][k], rows[i][k2], rows[i + 1][k2], rows[i + 1][k], VM.side);
         }
       }
-      for (const r of [rows[0], rows[rows.length - 1]]) {
-        vanes.quad(r[0], r[1], r[2], r[3], VM.cap);
-      }
+      /* The two end caps face opposite ways, so they cannot share one index order — the same
+         reason capFan takes startCap. See kestrel/geometry.md. */
+      const fwd = rows[0], aft = rows[rows.length - 1];
+      vanes.quad(fwd[3], fwd[2], fwd[1], fwd[0], VM.cap);
+      vanes.quad(aft[0], aft[1], aft[2], aft[3], VM.cap);
     }
     addMesh(g, vanes, nm + '_IntakeVanes', { geom: { crease: 42 } });
   }
