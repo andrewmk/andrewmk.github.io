@@ -2155,7 +2155,7 @@ function buildEngine(side) {
        duct is a rounded rectangle, and the first attempt made every zone a scaled copy of
        that rectangle, so the mouth ended in concentric rounded squares that read as a
        badge rather than as a round fan face sitting in a duct. */
-    const ring = (loop, r, z) => {
+    const inscribe = (loop, r, z) => {
       let cx = 0, cy = 0;
       for (const p of loop) { cx += p.x; cy += p.y; }
       cx /= loop.length; cy /= loop.length;
@@ -2201,7 +2201,7 @@ function buildEngine(side) {
        faces forward. The hub stands 0.020 proud of the face and is a quarter of the fan's
        diameter, which is where a real one sits. */
     const dr = duct[0];
-    const C = (r, z = -0.400) => ring(dr, r, z);
+    const C = (r, z = -0.400) => inscribe(dr, r, z);
     loft(ik, [C(0.088), dr], { mat: MAT.DARK });            // the duct's rear plate, round opening
     loft(ik, [C(0.030), C(0.088)], { mat: MAT.MET });       // the fan face
     loft(ik, [C(0.024), C(0.030)], { mat: MAT.DARK });      // the ring around the hub
