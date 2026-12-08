@@ -21,7 +21,27 @@ node tools/shot.mjs --help
 ```
 
 Writes `<out>/<view>.png` plus a `manifest.json` carrying the clock, the resolved camera
-direction, the rasteriser, and any console or page errors.
+direction, a hash of the canvas pixels, the rasteriser, and any console or page errors.
+
+### Why the pose is set before the camera is framed
+
+`setView()` ends in `fitDistance()`, which measures the ship's world bounding box to solve
+for a camera distance — so the framing depends on the pose the ship is in at that instant,
+and `applyPose()` sets that pose from `anim.clock`. Until something is frozen the rAF loop
+advances that clock, so framing first and freezing second fits the camera to whatever
+animation time the load happened to reach.
+
+That is not a theoretical concern: it put two runs of identical code up to 170/255 apart,
+more than most of the effects this harness exists to measure, and the difference showed up
+as thin lines along every edge of the ship with the flat areas untouched. The harness now
+freezes and sets the pose before any view is framed. Each PNG's manifest carries a canvas
+hash so two runs can be checked for agreement rather than assumed to.
+
+```sh
+node tools/shot.mjs --out renders/a
+node tools/shot.mjs --out renders/b
+python3 -c "import json;a=json.load(open('renders/a/manifest.json'));b=json.load(open('renders/b/manifest.json'));print([s['hash'] for s in a['shots']]==[s['hash'] for s in b['shots']])"
+```
 
 ### Rendering is hardware
 

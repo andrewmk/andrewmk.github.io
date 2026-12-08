@@ -1,6 +1,6 @@
 {
-  "takenAt": "2026-12-08T15:19:40.191Z",
-  "url": "http://127.0.0.1:46769/build_fighter.html",
+  "takenAt": "2026-12-08T15:43:23.683Z",
+  "url": "http://127.0.0.1:35013/build_fighter.html",
   "clock": 0.03,
   "bank": null,
   "size": {
@@ -23,6 +23,7 @@
     {
       "name": "side",
       "file": "/home/andrew/.thinkrail/worktrees/andrewmk-github-io/workspace-1/kestrel/renders/diag/h1/side.png",
+      "hash": "4b850727",
       "dirY": 0.2515,
       "view": "side",
       "lampsRemoved": []

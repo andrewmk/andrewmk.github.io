@@ -351,13 +351,50 @@ async function shoot(name, { clock, bank, dragUpPx = 0 }) {
 
   const file = join(outDir, `${name}.png`);
   await page.locator('#view').screenshot({ path: file });
+  /* A hash of the canvas taken in-page, recorded next to the PNG. Two runs whose hashes
+     agree but whose PNGs do not have a capture problem; two whose hashes differ have a
+     scene-state problem. Without this the two are indistinguishable from the outside,
+     and a before/after comparison built on either is guesswork. */
+  const hash = await page.evaluate(() => {
+    const el = window.RENDER.renderer.domElement;
+    const c = document.createElement('canvas');
+    c.width = el.width; c.height = el.height;
+    const x = c.getContext('2d', { willReadFrequently: true });
+    x.drawImage(el, 0, 0);
+    const d = x.getImageData(0, 0, c.width, c.height).data;
+    let h = 2166136261;
+    for (let i = 0; i < d.length; i += 4) {
+      h ^= d[i]; h = Math.imul(h, 16777619);
+      h ^= d[i + 1]; h = Math.imul(h, 16777619);
+      h ^= d[i + 2]; h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(16).padStart(8, '0');
+  });
   const orbit = await page.evaluate(() => window.RENDER.orbit());
   const removed = await page.evaluate(() => window.__lampsRemoved || []);
-  return { name, file, dirY: +orbit.dir[1].toFixed(4), view: orbit.view, lampsRemoved: removed };
+  return { name, file, hash, dirY: +orbit.dir[1].toFixed(4), view: orbit.view, lampsRemoved: removed };
+}
+
+/* Freeze and set the pose BEFORE any view is framed, not inside shoot().
+
+   setView() ends in fitDistance(), which measures the ship's world bounding box to solve
+   for a camera distance — so the framing depends on the pose the ship is in at that
+   instant. applyPose() sets that pose from anim.clock, and before anything is frozen the
+   rAF loop is advancing the clock. Framing first and freezing second therefore fit the
+   camera to whatever animation time the load happened to reach, which is different in
+   every run: two runs of identical code came out up to 170/255 apart, more than most of
+   the effects this harness measures. Freezing first makes the pose the same in every run,
+   so the fit is too. */
+async function freezeAt(clock, bank) {
+  await page.evaluate(({ clock, bank, lamps }) => {
+    window.RENDER.freeze();
+    window.RENDER.setPose(bank === undefined ? { clock } : { clock, bank });
+  }, { clock, bank, lamps: args.lamps });
 }
 
 const shots = [];
 const views = args.views || stats.views;
+await freezeAt(args.clock, args.bank);
 for (const v of views) {
   if (!stats.views.includes(v)) fail(`no such view "${v}"`, `available: ${stats.views.join(', ')}`);
   await page.evaluate(n => window.RENDER.setView(n), v);
