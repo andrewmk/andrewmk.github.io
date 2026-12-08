@@ -3,6 +3,7 @@ id: kestrel-intake-assembly
 type: submodule-design
 status: draft
 title: Kestrel engine intake assembly
+depends-on: [kestrel-geometry]
 ---
 
 ## Responsibility
@@ -62,27 +63,23 @@ that a ship-space panel seam would cross it needs its own slot. `toGeometry` der
 `MATS.length` rather than a fixed count, so adding a slot cannot silently drop triangles — which is the
 failure that lost the whole rivet population when the seventh slot was added.
 
-## The two winding rules
+## The winding rules, applied
 
-Every surface in this file is wound outward, and `addMesh` settles a spec's winding from its signed
-volume. **A duct is the exception**: its wall must face the axis to be seen from the mouth, so the
-intake is wound by hand and added `solid: false`. Expanding `cross(v1-v0, v2-v0)` for a loft whose
-points run counter-clockwise:
+The facing rules and what settles a spec's winding are owned by `kestrel-geometry`. What this
+assembly contributes is the one place they bite hardest: **the duct is a cavity**, so its wall must
+face the axis to be seen from the mouth, it is lofted aft-to-forward against a proud surface, and it
+is wound by hand and added `solid: false` rather than left to `orientOutward`.
 
-| rule | consequence |
-|---|---|
-| facing.z ~ -(r1 - r0) | a ring that **grows** along the step faces forward |
-| facing.xy ~ (z1 - z0) | a ring that moves **aft** along the step faces outboard |
-
-So a cavity is lofted aft-to-forward and a proud surface forward-to-aft. Get one backwards and the
-surface is culled — which looks exactly like the original flat mouth, so it fails silently.
+Its lofts pass `capEnd` only and never `capStart`, so the rule that settles a loft's two end caps
+— `kestrel-geometry` — cannot reach them. That is deliberate: a cavity's openings are not loft ends
+in the ordinary sense, and `capForward` is what closes the cavity's floor.
 
 ## Build one side and mirror it
 
 The port intake is the starboard assembly mirrored, and **negating x is orientation-reversing**: a
 loop written `x * side` comes out indexed in the opposite direction to the mirrored nose ring it has
 to meet, and the band between them twists. So the whole assembly is built in one canonical frame —
-the starboard one, where the rules above were derived — and mirrored once at the end, positions and
+the starboard one, where the facing rules were derived — and mirrored once at the end, positions and
 winding together.
 
 A twisted plate does not announce itself in a render at 30 px. It was found by measurement: the port
@@ -101,8 +98,6 @@ neither rule above was derived for that shape.
 
 - `status: draft` — this spec is new and has not been reviewed as a document. The behaviour it
   describes was confirmed by the user before it was built.
-- The repo has no other spec. This is the first node; `kestrel/report.md` remains the build narrative
-  and is not indexed by the spec graph, so nothing links to it from here.
 - The fan does not rotate. That was settled with the user and left alone; nothing here assumes it.
 
 ## Deferred

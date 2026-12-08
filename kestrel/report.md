@@ -22,7 +22,7 @@ sheet, fine grain the studio lights pick up once they rake across, oil running a
 along Z, broad blotchy oil staining aft of the machinery bays, damp grime held in recesses, and heat bloom
 around the nozzle axes. Effects sample a ship-space `aShip` vertex attribute rather than object space, so
 weathering stays put on a part that animates and lines up continuously across part boundaries.
-**Budget.** 67,002 triangles; 18 materials — the seven original PBR slots (HullCeramic,
+**Budget.** 67,642 triangles; 18 materials — the seven original PBR slots (HullCeramic,
 UndersideSlate, MarkingAmber, MachinedAlloy, PaintedFastener, CanopyGlass, ExhaustGlow), eight
 stencil slots (one per sticker image), two navigation-lens slots and FanAlloy. Markings are material
 zones plus decal patches.
@@ -276,6 +276,58 @@ first version did that and the port plate's quads twisted into a pinwheel. Nothi
 the measurement did — the port plate's normals averaged **-0.53** forward against the starboard's
 **-0.72**, and 3,542 of its 3,888 vertices were not the starboard's mirror. Both numbers are equal now.
 Mirroring a finished mesh and its winding together is the whole fix.
+
+**The gun pods were hollow, and the hole was not in the pods.** Both cannon pods read as open tubes
+from ahead — the warm shape behind the barrels is not a surface, it is the view straight through a
+missing forward bulkhead to the far side of the ship, panel seams and rivets and all. Measured on the
+live scene, **40 of 40** front-bulkhead triangles faced the wrong way on *both* pods, while all 320
+wall triangles and all 40 aft-cap triangles were correct.
+
+The cause was one line of shared geometry. `capFan` emitted both ends of a loft with the same index
+order, `tri(c, v[j], v[j+1])`, and a fan written that way carries the ring's own winding sign — so it
+agrees with the walls at one end and opposes them at the other. **One end of every capped loft in the
+file was inside-out.** A directed-edge audit found the same seam in **25 of 39** closed meshes: hull,
+wings, control surfaces, canopy, exhaust throats, intake vanes, fan blades, and the pods. Only the
+pods had an inverted cap facing the camera, which is why this was the one anyone saw.
+
+The safety net did not catch it because it cannot. `orientOutward` settles a spec's winding from its
+signed volume, and a volume over an inconsistently-wound solid is a near-cancellation — **0.014**
+measured where the true figure was **0.090** — so its sign came out an accident of where the part
+happened to sit in world space. On the starboard pod that accident preserved the defect; on the port
+pod the x-negation reversed everything, the volume went negative, and the flip repaired the walls and
+landed the front cap in the same wrong place. Reversing the *start* fan is correct for every
+combination of winding and step direction, which is what makes it safe on a mirrored build: there
+walls and caps land inboard together, the spec is consistent, and the oracle works. **0 of 37** closed
+meshes carry a seam now.
+
+**A hole is a bad thing to leave one check for.** `tools/shot.mjs` ends every run with a winding audit
+and exits 1: a closed mesh wound consistently has every directed edge `(a→b)` matched by exactly one
+`(b→a)`. Reintroducing the bug flags 21 of 37 closed meshes with both pods among them. Only closed
+meshes are judged — an open surface has boundary edges by construction — but open ones are counted and
+reported, so a mesh that quietly stops being closed is visible too.
+
+**A pod is a shoulder, not a slab.** Closing the bulkhead stopped the hole but the pod still read as a
+flat plate flanking the nose. Three reshapes of `GUN_TAB` were rendered from one identical camera — an
+ogive, a bulb, and the chisel that was chosen — so the shape was picked by looking rather than by
+description. Its forward section is machined alloy under the pod's existing z-threshold, which the
+reshape widens; that was raised and accepted, the gun mount being machinery in the same reading that
+gives the fan its own slot.
+
+**The muzzle is a bore, so the barrel stays open.** A closed solid occludes its own interior, so a cap
+across the mouth hides the bore: the barrel loft now stops at the rim, runs muzzle-to-pod — the
+direction a proud surface wants, and the opposite of the order its stations are written in — and is
+added `solid: false`, because an open surface has no volume for `orientOutward` to read and the loft's
+direction is what settles its winding. The bore is a hand-wound cavity in its own spec, one chain doing
+three jobs: an aft-to-forward wall at constant radius, a *growing* annulus for the face, and
+`capForward` for the floor. **80/80 wall, 80/80 annulus and 40/40 floor triangles face correctly on
+each side** — and they only do so because `barrelRing` walks the mirrored ring backwards, since a bore
+built for a counter-clockwise ring came out inside-out on the port side while the starboard one was
+right. Nothing at normal render size shows that.
+
+**Verified.** Seven views re-rendered before and after at one clock on hardware (ANGLE/NVIDIA Vulkan,
+RTX 5060 Ti): the winding fix moved 0.00–0.09% of pixels per view, the most on `front34`, and that
+change is the pod fronts closing; the gun reshapes moved a further 0.24% there and 0.00% at the
+nozzles. Zero console errors throughout.
 
 **Time and iterations.** ~40 minutes wall clock for the base ship, then a further detail pass across 10
 render-and-fix rounds. Fixed along the way: a NaN in a decal sampler, part pivots applied twice, fin cant
