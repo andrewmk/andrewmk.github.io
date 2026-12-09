@@ -3748,7 +3748,7 @@ const compMat = new THREE.ShaderMaterial({
       if (hazeInFront(uv, a, b) <= 0.0) return vec2(0.0);
       float s = hazeNoise(uv, uHazeT);
       float s2 = hazeNoise(uv + vec2(3.7, 1.3), uHazeT * 1.13);
-      return vec2(s, s2) * 0.0026 * mask * amt;
+      return vec2(s, s2) * 0.0011 * mask * amt;
     }
     void main(){
       vec2 p = (vUv - vec2(0.5, 0.53)) * vec2(aspect, 1.0);

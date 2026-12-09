@@ -44,6 +44,18 @@ three.js blits `DEPTH_BUFFER_BIT` out of its 4× multisample target into it, so 
 resolved depth with no extra geometry pass and no change to how the scene is antialiased. A separate
 haze-depth target would have answered the same question for one more pass and one more resource.
 
+**Strength is throttle-scaled travel, not a fixed offset.** The displacement is one constant times
+the cone mask times `clamp(anim.pulse * 0.55, 0, 1.2)`, so the same value buys roughly 1 px per
+1,000 px of window width at idle and roughly 2.3 px at full bank power — and most of what reads as
+strong is that swell with throttle, not the calm moment. Scaling the constant scales the whole
+envelope and keeps the swell.
+
+The level is set by eye rather than by arithmetic, and the user settled it as *visible but subtle*
+from rendered candidates at one frozen ship pose, the only difference between them being the
+constant. That is the method to repeat: at this size the gap between "present" and "gone" is under
+a pixel, so reasoning about the number does not settle it. It sits 58% below the value it was first
+built at.
+
 **Two descriptions of one plume.** The cone's axis is the pair of stations in `plumeAxis()` — the
 nozzle exit and a station down the plume — and both restate `buildExhaust()`'s exit and plume length
 as literals. Nothing checks that they agree: move the nozzle or lengthen the plume and the shimmer
@@ -65,5 +77,5 @@ keeps drawing its old cone, detached from the gas it stands in for.
 ## Unconfirmed
 
 - `status: draft` — new, and not yet reviewed as a document. The depth-ordered behaviour it describes
-  was confirmed by the user before it was built; the two limitations above are the ones the fix
-  leaves standing, not ones they were asked about.
+  was confirmed by the user before it was built, and so was the strength level; the two limitations
+  above are the ones the fix leaves standing, not ones they were asked about.
