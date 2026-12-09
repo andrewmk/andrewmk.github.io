@@ -105,8 +105,8 @@ attribute**, so none of it needed UVs, stays put on a part that animates, and li
 continuously across part boundaries exactly as the procedural grime already did. Two sources,
 split by what each is actually good at. Downloaded **CC0 maps from ambientCG** (PaintedMetal002,
 Metal046B, Metal021, PaintedMetal006) carry irregular organic staining — scratches, grime,
-dust, corrosion — which procedural noise does badly. Structure is **authored in
-`tools/tex/gen_skin.py`** instead: a seamless 1024 px height and roughness set of panel seams
+dust, corrosion — which procedural noise does badly. Structure is **authored and committed
+under `textures/skin/`** instead: a seamless 1024 px height and roughness set of panel seams
 and rivet rows at constant pitch, because the downloaded plate maps could not supply a layout
 that reads as aircraft panelling.
 
@@ -161,9 +161,9 @@ outline and options the plate was built from rather than re-derived inline each 
 callers had each copied it, and one had already drifted to a half-thickness that only agreed by luck.
 
 **Stencils.** Eight decals — NO STEP, DANGER, CAUTION, hazard chevrons, airframe serial,
-walkway arrow, rescue hoist point, panel ID — drawn by `tools/tex/gen_decals.py` with Arial
-Narrow Bold and then eroded, because legible text is not something a grime texture can contain.
-The first erosion pass was too strong and "NO STEP" read as "NO ST"; a stencil you cannot read
+walkway arrow, rescue hoist point, panel ID — drawn with Arial Narrow Bold, committed as PNGs
+under `textures/decals/`, and then eroded, because legible text is not something a grime
+texture can contain. The first erosion pass was too strong and "NO STEP" read as "NO ST"; a stencil you cannot read
 is damage, not weathering, so the ink is now kept near-opaque and knocked back with fine
 pinholes plus edge-weighted flaking. Stencils are the one thing on the ship with real UVs:
 `Spec` gained a `uv` channel and `stencil()` records the patch's parametric coordinates, so a
@@ -177,10 +177,10 @@ quarter turn. Patch aspect is matched to the source image, or the letters squash
 is blocked as cross-origin — so double-clicking the HTML requested twenty-odd maps, failed every
 one, and spammed CORS errors while the hull quietly rendered bare. The texture layer is now
 switched off up front on `file:` rather than failing per map, so the page still loads and still
-reads as a ship (67,002 tris, zero console errors) instead of half-working. The count is the same
-over http — the texture layer is a set of maps, not geometry. Textures total 6.5 MB across 42 files; provenance and
-licences are in `textures/SOURCES.md`, including the five downloaded sets that were inspected,
-rejected for looking synthetic, and deleted.
+reads as a ship (67,642 tris, zero console errors) instead of half-working. The count is the same
+over http — the texture layer is a set of maps, not geometry. Textures total 4.5 MB across 27
+files; provenance and licences are in `textures/SOURCES.md`, including the seven downloaded
+sets that were inspected, rejected for looking synthetic, and deleted.
 
 **Parts (14).** Body, Canopy, Wing_L, Wing_R, Aileron_L, Aileron_R, Flap_L, Flap_R, Engine_L, Engine_R,
 Exhaust_L, Exhaust_R, Gun_L, Gun_R. Pivots: CG for Body, front hinge for Canopy, root leading edge for the
