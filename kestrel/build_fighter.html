@@ -4089,9 +4089,17 @@ document.getElementById('stats').innerHTML =
 
 /* ------------------------------------------------------------------ main loop ----- */
 let frozen = false, last = performance.now() / 1000;
+/* setSize disposes and reallocates three render targets and then re-frames the camera,
+   which runs fitDistance's iterative solve. Dragging a window edge fires resize once per
+   event, so calling it straight from the listener rebuilds the whole post chain dozens of
+   times to reach one final geometry. The listener now only raises a flag and the loop
+   applies it, at most once per frame and always before the pose and the draw — the last
+   size in a burst is the only one that matters, and nothing reads the intermediates. */
+let resizePending = false;
 function frame(now) {
   requestAnimationFrame(frame);
   const t = now / 1000, dt = Math.min(0.05, t - last); last = t;
+  if (resizePending) { resizePending = false; if (!frozen) setSize(window.innerWidth, window.innerHeight); }
   if (!frozen) {
     anim.clock += dt;
     if (anim.bankT >= 0) { anim.bankT += dt; if (anim.bankT > BANK_DUR + 0.04) anim.bankT = -1; }
@@ -4100,7 +4108,7 @@ function frame(now) {
   draw();
 }
 setSize(Math.min(window.innerWidth, 1600), Math.min(window.innerHeight, 1200));
-window.addEventListener('resize', () => { if (!frozen) setSize(window.innerWidth, window.innerHeight); });
+window.addEventListener('resize', () => { if (!frozen) resizePending = true; });
 applyPose(poseFor(-1, 0));
 requestAnimationFrame(frame);
 
