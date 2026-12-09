@@ -3665,10 +3665,14 @@ const blurMat = new THREE.ShaderMaterial({
 const compMat = new THREE.ShaderMaterial({
   uniforms: { tScene: { value: null }, tBloom: { value: null }, bloom: { value: 0.34 }, aspect: { value: 1.3333 }, res: { value: new THREE.Vector2(1, 1) },
               uNozA: { value: new THREE.Vector4() }, uNozB: { value: new THREE.Vector4() },
+              tDepth: { value: null }, uProjInv: { value: new THREE.Matrix4() },
+              uExitA: { value: new THREE.Vector3() }, uTailA: { value: new THREE.Vector3() },
+              uExitB: { value: new THREE.Vector3() }, uTailB: { value: new THREE.Vector3() },
               uHaze: { value: 0 }, uHazeT: { value: 0 } },
   vertexShader: VERT, depthTest: false, depthWrite: false,
-  fragmentShader: `uniform sampler2D tScene, tBloom; uniform float bloom, aspect; uniform vec2 res;
+  fragmentShader: `uniform sampler2D tScene, tBloom, tDepth; uniform float bloom, aspect; uniform vec2 res;
     uniform vec4 uNozA, uNozB; uniform float uHaze, uHazeT;
+    uniform mat4 uProjInv; uniform vec3 uExitA, uTailA, uExitB, uTailB;
     varying vec2 vUv;
     vec3 aces(vec3 x){ const float a=2.51,b=0.03,c=2.43,d=0.59,e=0.14;
       return clamp((x*(a*x+b))/(x*(c*x+d)+e), 0.0, 1.0); }
@@ -3676,9 +3680,13 @@ const compMat = new THREE.ShaderMaterial({
 
     /* ---- exhaust heat shimmer ---------------------------------------------------
        Hot exhaust is a gradient in air density, and a density gradient refracts, so
-       everything seen through the plume ripples. This is that refraction, done in screen
-       space: each nozzle hands us its axis projected to UV, and we displace the scene
-       lookup inside a cone around it.
+       everything seen through the plume ripples. This is that refraction: each nozzle
+       hands us its axis projected to UV, and we displace the scene lookup inside a
+       cone around it.
+
+       The cone is drawn in screen space, so it says where the gas is but not what the gas is
+       in front of; hazeInFront() supplies that, because refraction only bends light that passed
+       through it. kestrel-exhaust-shimmer.
 
        The axis is measured rather than assumed, by projecting a point at the nozzle exit
        and a second one down at the end of the visible plume. That means the effect
@@ -3693,7 +3701,34 @@ const compMat = new THREE.ShaderMaterial({
       float c = sin((p.x + p.y) * 61.0 - t * 5.1);
       return a * 0.5 + b * 0.3 + c * 0.2;
     }
-    vec2 hazeWarp(vec2 uv, vec4 n, float amt){
+    /* Is this plume between the camera and whatever the pixel shows? View space, where the
+       camera sits at the origin looking down -z: unproject the depth, then compare the
+       surface's distance along the pixel's ray with the distance to the nearest point of the
+       exit-to-tail segment. Gas nearer than the surface refracts it; surface nearer than the gas
+       does not move. That nearest point is a line-line intersection, indeterminate when the ray
+       runs along the axis -- looking straight down a plume -- so the fallback takes the nearer
+       end of the segment, which is the gas the pixel looks through anyway. */
+    float hazeInFront(vec2 uv, vec3 a, vec3 b){
+      vec4 v = uProjInv * vec4(uv * 2.0 - 1.0, texture2D(tDepth, uv).x * 2.0 - 1.0, 1.0);
+      if (v.w <= 0.0) return 0.0;
+      vec3 surf = v.xyz / v.w;
+      float rayLen = length(surf);
+      vec3 ray = surf / max(rayLen, 1e-6);
+      vec3 u = b - a;
+      float uu = max(dot(u, u), 1e-9);
+      float ru = dot(ray, u), um = dot(u, a);
+      float den = uu - ru * ru;
+      float k;
+      if (den < 1e-6) {
+        k = dot(a, ray) <= dot(b, ray) ? 0.0 : 1.0;
+      } else {
+        float alongRay = (dot(ray, a) * uu - ru * um) / den;
+        k = clamp((alongRay * ru - um) / uu, 0.0, 1.0);
+      }
+      float along = dot(a + u * k, ray);
+      return (along > 0.0 && along < rayLen) ? 1.0 : 0.0;
+    }
+    vec2 hazeWarp(vec2 uv, vec4 n, vec3 a, vec3 b, float amt){
       if (amt <= 0.0) return vec2(0.0);
       // Corrected for aspect so the cone is a cone on screen, not a skewed oval.
       vec2 ax = (n.zw - n.xy) * vec2(aspect, 1.0);
@@ -3710,6 +3745,7 @@ const compMat = new THREE.ShaderMaterial({
       // distortion never touches the nozzle lip and does not snap at the end of the cone.
       mask *= smoothstep(0.0, 0.10, t) * (1.0 - smoothstep(0.50, 1.0, t));
       if (mask <= 0.0) return vec2(0.0);
+      if (hazeInFront(uv, a, b) <= 0.0) return vec2(0.0);
       float s = hazeNoise(uv, uHazeT);
       float s2 = hazeNoise(uv + vec2(3.7, 1.3), uHazeT * 1.13);
       return vec2(s, s2) * 0.0026 * mask * amt;
@@ -3721,7 +3757,8 @@ const compMat = new THREE.ShaderMaterial({
       vec3 bd = mix(vec3(0.0105,0.0128,0.0168), vec3(0.082,0.093,0.110), pow(g, 1.7));
       bd *= 1.0 - 0.32 * smoothstep(0.55, 1.15, r);
       // Both nozzles contribute; normally only one is in front of the camera.
-      vec2 duv = hazeWarp(vUv, uNozA, uHaze) + hazeWarp(vUv, uNozB, uHaze);
+      vec2 duv = hazeWarp(vUv, uNozA, uExitA, uTailA, uHaze)
+               + hazeWarp(vUv, uNozB, uExitB, uTailB, uHaze);
       vec2 suv = clamp(vUv + duv, vec2(0.001), vec2(0.999));
       vec4 fg = texture2D(tScene, suv);
       vec3 col = mix(bd, fg.rgb, clamp(fg.a, 0.0, 1.0)) + texture2D(tBloom, suv).rgb * bloom;
@@ -3731,17 +3768,19 @@ const compMat = new THREE.ShaderMaterial({
       gl_FragColor = vec4(srgb, 1.0);
     }`
 });
-/* Project a nozzle's plume axis to screen UV. Two points -- the exit and a station near
-   the end of the visible plume -- define the cone. Returns false when the nozzle is
-   behind the camera, where the perspective divide would fold the axis over and place the
-   cone somewhere nonsense. */
-const _pt = new THREE.Vector3();
-function plumeAxis(side, out) {
+/* Project a nozzle's plume axis to screen UV, and hand back the same two points in view
+   space for the depth gate. Two points -- the exit and a station near the end of the
+   visible plume -- define the cone. Returns false when the nozzle is behind the camera,
+   where the perspective divide would fold the axis over and place the cone somewhere
+   nonsense. */
+const _pt = new THREE.Vector3(), _vpt = new THREE.Vector3(), _projInv = new THREE.Matrix4();
+function plumeAxis(side, out, exit, tail) {
   let ok = true;
   for (let i = 0; i < 2; i++) {
     _pt.set(side * 0.55, 0.05, 2.34 + i * 1.62).applyMatrix4(ship.matrixWorld);
-    const vz = _pt.clone().applyMatrix4(camera.matrixWorldInverse).z;
-    if (vz > -0.02) ok = false;
+    _vpt.copy(_pt).applyMatrix4(camera.matrixWorldInverse);
+    if (_vpt.z > -0.02) ok = false;
+    (i ? tail : exit).copy(_vpt);
     _pt.project(camera);
     out.setComponent(i * 2, _pt.x * 0.5 + 0.5);
     out.setComponent(i * 2 + 1, _pt.y * 0.5 + 0.5);
@@ -3749,12 +3788,18 @@ function plumeAxis(side, out) {
   return ok;
 }
 const _nozA = new THREE.Vector4(), _nozB = new THREE.Vector4();
+const _exitA = new THREE.Vector3(), _tailA = new THREE.Vector3();
+const _exitB = new THREE.Vector3(), _tailB = new THREE.Vector3();
 
 let rtScene, rtA, rtB;
 function makeTargets(w, h) {
   const base = { type: THREE.HalfFloatType, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter };
-  if (rtScene) rtScene.dispose(); if (rtA) rtA.dispose(); if (rtB) rtB.dispose();
+  if (rtScene) { if (rtScene.depthTexture) rtScene.depthTexture.dispose(); rtScene.dispose(); }
+  if (rtA) rtA.dispose(); if (rtB) rtB.dispose();
   rtScene = new THREE.WebGLRenderTarget(w, h, Object.assign({ samples: 4, depthBuffer: true }, base));
+  /* The shimmer's depth gate reads this back in the composite pass. three.js blits
+     DEPTH_BUFFER_BIT out of the 4x multisample target into it, so no second pass is needed. */
+  rtScene.depthTexture = new THREE.DepthTexture(w, h);
   const hw = Math.max(2, w >> 1), hh = Math.max(2, h >> 1);
   rtA = new THREE.WebGLRenderTarget(hw, hh, base);
   rtB = new THREE.WebGLRenderTarget(hw, hh, base);
@@ -3794,9 +3839,15 @@ function draw() {
   // Heat shimmer. Read after the scene pass so the world matrices here are the ones the
   // geometry was actually drawn with, and off entirely when neither nozzle is in front
   // of the camera -- a cold engine, or one out of frame, should not shimmer.
-  const hzA = plumeAxis(1, _nozA), hzB = plumeAxis(-1, _nozB);
+  const hzA = plumeAxis(1, _nozA, _exitA, _tailA), hzB = plumeAxis(-1, _nozB, _exitB, _tailB);
   compMat.uniforms.uNozA.value.copy(_nozA);
   compMat.uniforms.uNozB.value.copy(_nozB);
+  compMat.uniforms.uExitA.value.copy(_exitA);
+  compMat.uniforms.uTailA.value.copy(_tailA);
+  compMat.uniforms.uExitB.value.copy(_exitB);
+  compMat.uniforms.uTailB.value.copy(_tailB);
+  compMat.uniforms.tDepth.value = rtScene.depthTexture;
+  compMat.uniforms.uProjInv.value.copy(_projInv.copy(camera.projectionMatrix).invert());
   compMat.uniforms.uHaze.value = (hzA || hzB) ? clamp(anim.pulse * 0.55, 0, 1.2) : 0;
   compMat.uniforms.uHazeT.value = anim.clock;
   renderer.setRenderTarget(null);
