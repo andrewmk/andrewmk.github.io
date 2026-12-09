@@ -342,7 +342,7 @@ const CLOSEUPS = {
 
 /* Set the clock, the pose and the camera, then force one draw. freeze() first so the
    rAF loop cannot advance the clock between our setPose and our draw. */
-async function shoot(name, { clock, bank, dragUpPx = 0, aim = null }) {
+async function shoot(name, { clock, bank, aim = null }) {
   await page.evaluate(({ clock, bank, lamps }) => {
     window.RENDER.freeze();
     window.RENDER.setPose(bank === undefined ? { clock } : { clock, bank });
@@ -372,12 +372,6 @@ async function shoot(name, { clock, bank, dragUpPx = 0, aim = null }) {
     }
   }, { clock, bank: args.bank, lamps: args.lamps });
 
-  if (dragUpPx) {
-    // Drag *up*: orbit.el += dy * rotSpeed and orbitDir reads phi - el, so a negative
-    // dy pushes phi toward maxPhi — under the ship. All seven presets sit above the
-    // horizon, so this is the only way to reach the framing the bleed lives in.
-    await dragBy(0, -dragUpPx);
-  }
   if (aim) {
     await dragBy(aim.dragX, aim.dragY);
     if (aim.deltaY) await wheelBy(aim.deltaY);

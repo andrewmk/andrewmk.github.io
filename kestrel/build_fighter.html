@@ -887,7 +887,6 @@ const decMats = DECAL_FILES.map(([slot, file]) => {
         .replace('#include <common>', '#include <common>\nattribute vec3 aShip;\nuniform float uFlex;\nfloat flexBend(float ax){float t=clamp((abs(ax)-'+FLEX_ROOT+')/('+FLEX_TIP+'-'+FLEX_ROOT+'),0.0,1.0);return t*t*(3.0-2.0*t);}')
         .replace('#include <begin_vertex>', '#include <begin_vertex>\n  transformed.y += uFlex * flexBend(aShip.x);');
       sh.uniforms.uFlex = uFlex;
-      flexShaders.push(sh);
     };
     m.customProgramCacheKey = () => 'decalFlex';
   }
@@ -970,7 +969,6 @@ if (HAVE_TEX) loadAllTextures(0);
    Everything is driven by one shared uniform, so a single assignment per frame moves
    the whole assembly consistently. */
 const uFlex = { value: 0 };
-const flexShaders = [];
 /* Root and tip are measured off the built airframe, not chosen: the wing surface starts
    at |x| = 0.94 and the winglet ends at 3.01. Starting the bend any inboard than the
    root would flex the fuselage and the engine nacelles, which are bolted to the centre
@@ -985,9 +983,9 @@ float flexBend(float ax) {
   float t = clamp((abs(ax) - ${FLEX_ROOT}) / (${FLEX_TIP} - ${FLEX_ROOT}), 0.0, 1.0);
   return t * t * (3.0 - 2.0 * t);
 }`;
+/* One place wires the shared uniform, so a material cannot be given the bend without it. */
 function registerFlex(sh) {
   sh.uniforms.uFlex = uFlex;
-  flexShaders.push(sh);
 }
 /* The same curve in JavaScript, for the things that are not vertices and so cannot be
    bent in the vertex shader. The navigation lights are PointLights: the lens above them
@@ -2883,7 +2881,6 @@ function gFairing(spec, surf, u, v, len, rad, o) {
 
 /* ------------------------------------------------------------------ placements --- */
 const RV = { cap: MAT.FAST, side: MAT.FAST };
-const RV_SEAM = { cap: MAT.DARK, side: MAT.DARK };
 const RV_MET = { cap: MAT.MET, side: MAT.MET };
 
 function bodyGreebles() {
@@ -3056,7 +3053,9 @@ function engineGreebles(side) {
    scalloped flame-holder petals, actuator fairings and an aft heat shield. */
 function exhaustGreebles(side) {
   const nm = side > 0 ? 'Exhaust_R' : 'Exhaust_L';
-  const g = exhausts[side > 0 ? 0 : 1];
+  // PART[nm] like every other greeble pass; the exhausts[] index it replaced depended on
+  // the order buildExhaust was called in.
+  const g = PART[nm];
   const zExit = 2.34, cx = 0.55, cy = 0.05;
   const solid = new Spec();
   const N = 32, rx = 0.158, ry = 0.115;
