@@ -136,3 +136,42 @@ only thing that showed it. Reintroducing the bug flags 21 of 37 closed meshes, b
 **Only closed meshes are judged.** A decal, a duct, or the uncapped gun barrels has boundary edges
 by construction, and on an open surface no edge count can say which way is out. Those are counted
 and reported rather than dropped, so a mesh that quietly stops being closed is visible.
+## export.mjs — the glb
+
+The ship is generated code: there is no model file in the repo to convert, because the geometry,
+the materials and the weathering only exist once `build_fighter.html` has run. This drives the page
+in headless Chromium and asks it for the file — `tools/bake.js` is the half that runs inside the
+page. The contract it works to is `export.md`; this section is only about operating it.
+
+```sh
+node tools/export.mjs                          # → export/kestrel.glb
+node tools/export.mjs --dump                   # also both atlases as PNGs
+node tools/export.mjs --atlas 2048 --mr 1024   # a smaller, faster run
+node tools/export.mjs --out /tmp/k.glb
+node tools/export.mjs --help
+```
+
+Writes `export/kestrel.glb` and prints what went in: mesh count, triangle total, island count,
+density, which slots baked and which were dropped. Those counts are the check that the mesh layer
+did not change under the exporter — the ship is 66,406 triangles today, and a run that reports
+something else has found something.
+
+Playwright resolves the same way `shot.mjs` resolves it:
+
+```sh
+KESTREL_PLAYWRIGHT=/path/to/node_modules node tools/export.mjs
+```
+
+### The file is checked by reading it back
+
+`--dump` writes the atlases beside the `.glb`, because a baked noise image can be looked at
+directly and an atlas that is nine tenths black is obvious in a second. It was: the layout's
+dominant-axis argmax had an inverted branch, which projected a third of the triangles edge-on so
+they painted nothing, and **every number the run printed was still correct** — 9% of the island
+area painted where it should have been 30%. A black atlas is the only signal, which is why the
+dump exists.
+
+The stronger check is the round trip: load the `.glb` back with `GLTFLoader` and render it, then
+compare against `shot.mjs` from the page's own camera direction. Two things that look like export
+bugs are not — the `NO STEP` stencils read mirrored from above in the live scene too, and the
+exported hull is darker than a page render because the page has a studio the viewer does not.

@@ -93,11 +93,7 @@ window.kestrelExport = async function (opts) {
         /* Dominant axis and facing, from the averaged vertex normal: stable where a face
            normal is degenerate, and it is the normal the bake's sign guard compares
            against, so the two agree about which way a surface is turned.
-
-           The argmax below has to be a real argmax. An inverted branch here is silent:
-           every triangle whose largest component is not the first one lands on an axis
-           nearly perpendicular to its own face, projects to a sliver, and paints nothing
-           — the atlas comes out three quarters black and still exports without an error. */
+           This argmax must stay a real argmax — export.md. */
         const ax = (rec.nrm[0] + rec.nrm[3] + rec.nrm[6]) / 3;
         const ay = (rec.nrm[1] + rec.nrm[4] + rec.nrm[7]) / 3;
         const az = (rec.nrm[2] + rec.nrm[5] + rec.nrm[8]) / 3;
