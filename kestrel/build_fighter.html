@@ -49,6 +49,12 @@
 </div>
 
 <script type="module">
+/* The import below has to be a literal specifier, so the constant beside it names the same
+   build for everyone else who needs to reach it: tools/bake.js pins the addons it loads to
+   this exact URL, because unpkg's `?module` rewrite resolves `three` to `three@latest`,
+   which would hand an exporter a second copy of the library at a different version.
+   Bumping the import means bumping this too — bake.js fails the run if they disagree. */
+const THREE_URL = 'https://unpkg.com/three@0.160.1/build/three.module.js';
 import * as THREE from 'https://unpkg.com/three@0.160.1/build/three.module.js';
 
 /* =====================================================================================
@@ -996,72 +1002,20 @@ const flexBendJS = ax => {
   return t * t * (3 - 2 * t);
 };
 
-function weather(mat, seed, opt = {}) {
-  const o = Object.assign({
-    streak: 1.0, scorch: 0.0, grain: 1.0, tone: 0.055,
-    // structure and weathering
-    skin: 0.0,                     // panel seams + rivets (authored)
-    skinScale: 0.30,               // tiles per ship-space unit
-    paint: 0.0,                     // scratched and chipped paint
-    grime: 0.0,                     // broad dirt
-    dust: 0.0,                      // fine dust
-    rust: 0.0,                      // corrosion blooms
-  }, opt);
-  // Tuning hooks, so a layer can be switched off from the URL without editing the
-  // file: ?notex drops every photographic term and ?nostreak drops the procedural
-  // oil streaks, so a single layer can be compared against the ship without textures.
-  const Q = (typeof location !== 'undefined' && location.search) ? new URLSearchParams(location.search) : new URLSearchParams();
-  if (Q.has('notex')) { o.skin = o.paint = o.grime = o.dust = o.rust = 0; }
-  if (!HAVE_TEX) { o.skin = o.paint = o.grime = o.dust = o.rust = 0; }
-  if (Q.has('nostreak')) o.streak = 0;
-  if (Q.has('nograin')) o.grain = 0;
-  // bisect a single photographic layer at a time
-  if (Q.has('noskin')) o.skin = 0;
-  if (Q.has('nopaint')) o.paint = 0;
-  if (Q.has('nogrime')) o.grime = 0;
-  if (Q.has('nodust')) o.dust = 0;
-  if (Q.has('norust')) o.rust = 0;
-  // Which maps this material actually needs.
-  const need = {
-    SKIN: o.skin > 0,
-    PAINT: o.paint > 0,
-    GRIME: o.grime > 0,
-    DUST: o.dust > 0,
-    RUST: o.rust > 0,
-  };
-  mat.onBeforeCompile = (sh) => {
-    sh.uniforms.uWSeed = { value: seed };
-    sh.uniforms.uWStreak = { value: o.streak };
-    sh.uniforms.uWScorch = { value: o.scorch };
-    sh.uniforms.uWGrain = { value: o.grain };
-    sh.uniforms.uWTone = { value: o.tone };
-    sh.uniforms.uWBatch = { value: o.batch === undefined ? 0.16 : o.batch };
-    sh.uniforms.uWWear = { value: o.wear === undefined ? 0.55 : o.wear };
+/* ---- the weathering GLSL, in one place ----------------------------------------
+   These three strings are the whole surface treatment: the shared noise and
+   triplanar helpers, the albedo pass and the roughness pass. `weather()` injects
+   them into the live material, and `tools/export.mjs` injects *the same strings*
+   into a bake material that rasterises them into a texture atlas instead of into
+   the frame. They are named consts rather than inline literals for that second
+   consumer: two copies of 12 KB of GLSL would drift, and the drift would only
+   show up as an exported model that does not match the page.
 
-    for (const [k, v] of [['uSkinH', TEX.skinH], ['uSkinR', TEX.skinR],
-      ['uPaintC', TEX.paintC], ['uPaintR', TEX.paintR], ['uGrimeC', TEX.grimeC],
-      ['uDustC', TEX.dustC], ['uRustC', TEX.rustC]]) {
-      if (v) sh.uniforms[k] = { value: v };
-    }
-    sh.uniforms.uSkinW = { value: o.skin };
-    sh.uniforms.uSkinScale = { value: o.skinScale };
-    sh.uniforms.uPaintW = { value: o.paint };
-    sh.uniforms.uGrimeW = { value: o.grime };
-    sh.uniforms.uDustW = { value: o.dust };
-    sh.uniforms.uRustW = { value: o.rust };
-    sh.uniforms.uWSeedT = { value: seed };
-
-    let defs = '';
-    for (const [k, on] of Object.entries(need)) if (on) defs += '#define FX_' + k + '\n';
-
-    sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute vec3 aShip;\nattribute float aCav;\nvarying vec3 vShip;\nvarying float vCav;' + FLEX_GLSL)
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\n  vShip = aShip;\n  vCav = aCav;\n  transformed.y += uFlex * flexBend(aShip.x);');
-    registerFlex(sh);
-
-    sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', `#include <common>
-${defs}
+   Both passes are written against the variable names three.js's own chunks use --
+   `diffuseColor`, `roughnessFactor`, `vShip`, `vCav` -- so a consumer can declare
+   those names itself and run the block verbatim. That is what lets the bake share
+   the code instead of restating it. */
+const WX_PARS_GLSL = `
 varying vec3 vShip;
 varying float vCav;
 uniform float uWSeed, uWStreak, uWScorch, uWGrain, uWTone;
@@ -1137,8 +1091,9 @@ float fxTri1(sampler2D t, vec3 p, vec3 n, float sc){
    therefore read from the height *value* instead -- seams darkened, rivet crowns
    lifted -- which is stable because it depends only on what is under the pixel. The
    skin's roughness map carries the rest of the difference between a seam and clean
-   paint. */`)
-      .replace('#include <color_fragment>', `#include <color_fragment>
+   paint. */
+`;
+const WX_ALBEDO_GLSL = `
   {
     vec3 sp = vShip;
     vec3 fn = normalize(cross(dFdx(sp), dFdy(sp)));
@@ -1284,8 +1239,9 @@ float fxTri1(sampler2D t, vec3 p, vec3 n, float sc){
       vec3 burn = mix(vec3(0.30, 0.24, 0.20), vec3(0.15, 0.16, 0.19), wFbm(sp * 6.0));
       diffuseColor.rgb = mix(diffuseColor.rgb, burn, clamp(heat, 0.0, 1.0) * uWScorch);
     }
-  }`)
-      .replace('#include <roughnessmap_fragment>', `#include <roughnessmap_fragment>
+  }
+`;
+const WX_ROUGHNESS_GLSL = `
   {
     vec3 sp = vShip;
     vec3 fn = normalize(cross(dFdx(sp), dFdy(sp)));
@@ -1316,7 +1272,82 @@ float fxTri1(sampler2D t, vec3 p, vec3 n, float sc){
     roughnessFactor = clamp(roughnessFactor
                             - smoothstep(0.18, 0.62, -vCav) * 0.16
                             + smoothstep(0.05, 0.40, vCav) * 0.10, 0.045, 1.0);
-  }`);
+  }
+`;
+
+function weather(mat, seed, opt = {}) {
+  const o = Object.assign({
+    streak: 1.0, scorch: 0.0, grain: 1.0, tone: 0.055,
+    // structure and weathering
+    skin: 0.0,                     // panel seams + rivets (authored)
+    skinScale: 0.30,               // tiles per ship-space unit
+    paint: 0.0,                     // scratched and chipped paint
+    grime: 0.0,                     // broad dirt
+    dust: 0.0,                      // fine dust
+    rust: 0.0,                      // corrosion blooms
+  }, opt);
+  // Tuning hooks, so a layer can be switched off from the URL without editing the
+  // file: ?notex drops every photographic term and ?nostreak drops the procedural
+  // oil streaks, so a single layer can be compared against the ship without textures.
+  const Q = (typeof location !== 'undefined' && location.search) ? new URLSearchParams(location.search) : new URLSearchParams();
+  if (Q.has('notex')) { o.skin = o.paint = o.grime = o.dust = o.rust = 0; }
+  if (!HAVE_TEX) { o.skin = o.paint = o.grime = o.dust = o.rust = 0; }
+  if (Q.has('nostreak')) o.streak = 0;
+  if (Q.has('nograin')) o.grain = 0;
+  // bisect a single photographic layer at a time
+  if (Q.has('noskin')) o.skin = 0;
+  if (Q.has('nopaint')) o.paint = 0;
+  if (Q.has('nogrime')) o.grime = 0;
+  if (Q.has('nodust')) o.dust = 0;
+  if (Q.has('norust')) o.rust = 0;
+  /* Recorded, not just applied. `tools/export.mjs` bakes these very weights into a
+     texture atlas instead of into the frame, and it reads them off the material rather
+     than restating them -- so a retune here reaches the exporter without anyone having
+     to remember the exporter exists. Saved after the URL overrides, because those are
+     part of what this material actually renders with. */
+  mat.userData.weather = { seed, ...o };
+  // Which maps this material actually needs.
+  const need = {
+    SKIN: o.skin > 0,
+    PAINT: o.paint > 0,
+    GRIME: o.grime > 0,
+    DUST: o.dust > 0,
+    RUST: o.rust > 0,
+  };
+  mat.onBeforeCompile = (sh) => {
+    sh.uniforms.uWSeed = { value: seed };
+    sh.uniforms.uWStreak = { value: o.streak };
+    sh.uniforms.uWScorch = { value: o.scorch };
+    sh.uniforms.uWGrain = { value: o.grain };
+    sh.uniforms.uWTone = { value: o.tone };
+    sh.uniforms.uWBatch = { value: o.batch === undefined ? 0.16 : o.batch };
+    sh.uniforms.uWWear = { value: o.wear === undefined ? 0.55 : o.wear };
+
+    for (const [k, v] of [['uSkinH', TEX.skinH], ['uSkinR', TEX.skinR],
+      ['uPaintC', TEX.paintC], ['uPaintR', TEX.paintR], ['uGrimeC', TEX.grimeC],
+      ['uDustC', TEX.dustC], ['uRustC', TEX.rustC]]) {
+      if (v) sh.uniforms[k] = { value: v };
+    }
+    sh.uniforms.uSkinW = { value: o.skin };
+    sh.uniforms.uSkinScale = { value: o.skinScale };
+    sh.uniforms.uPaintW = { value: o.paint };
+    sh.uniforms.uGrimeW = { value: o.grime };
+    sh.uniforms.uDustW = { value: o.dust };
+    sh.uniforms.uRustW = { value: o.rust };
+    sh.uniforms.uWSeedT = { value: seed };
+
+    let defs = '';
+    for (const [k, on] of Object.entries(need)) if (on) defs += '#define FX_' + k + '\n';
+
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute vec3 aShip;\nattribute float aCav;\nvarying vec3 vShip;\nvarying float vCav;' + FLEX_GLSL)
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\n  vShip = aShip;\n  vCav = aCav;\n  transformed.y += uFlex * flexBend(aShip.x);');
+    registerFlex(sh);
+
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\n' + defs + WX_PARS_GLSL)
+      .replace('#include <color_fragment>', '#include <color_fragment>\n' + WX_ALBEDO_GLSL)
+      .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\n' + WX_ROUGHNESS_GLSL);
   };
   mat.customProgramCacheKey = () =>
     'w' + seed + '_' + o.streak + '_' + o.scorch + '_' + o.grain + '_' + o.tone +
@@ -4110,6 +4141,21 @@ setSize(Math.min(window.innerWidth, 1600), Math.min(window.innerHeight, 1200));
 window.addEventListener('resize', () => { if (!frozen) resizePending = true; });
 applyPose(poseFor(-1, 0));
 requestAnimationFrame(frame);
+
+/* ---------------------------------------------------------------- export API ------- */
+/* What `tools/export.mjs` needs from the page and cannot reach any other way. `window.RENDER`
+   already carries the scene, the ship and MATS, and each material carries its weather weights
+   in `userData.weather`, so what is left here is the three things with no other home: the
+   THREE instance the scene is built with (the page imports it as a module, so it is not
+   global), the weathering GLSL in its three parts, and the texture library the bake samples
+   by reference rather than by re-reading the files. */
+window.KESTREL = {
+  three: THREE,
+  threeUrl: THREE_URL,
+  revision: THREE.REVISION,
+  glsl: { pars: WX_PARS_GLSL, albedo: WX_ALBEDO_GLSL, roughness: WX_ROUGHNESS_GLSL },
+  tex: TEX,
+};
 
 /* --------------------------------------------------------------- render API ------- */
 window.RENDER = {
