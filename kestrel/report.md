@@ -7,7 +7,8 @@ symmetric arrow; amber markings against cyan exhaust keep the silhouette legible
 rounded profiles, plates and conformal decal patches; crease-angle normal splitting keeps panels hard and
 curves smooth. Studio = five fixed lights plus a PMREM environment baked from script-built softbox panels;
 an in-script bright-pass/blur/ACES composite draws the backdrop and bloom, identically for every render.
-**Surface detail.** Everything below is generated on the same parametric surfaces that define the hull,
+**Surface detail.** *(Describes the detail layer as built; the layer was deleted at the 10k landing —
+see **Reduction** below.)* Everything below is generated on the same parametric surfaces that define the hull,
 wings and nacelles, so nothing floats: panel-line networks (circumferential and longitudinal on the hull,
 spanwise and chordwise on the wings, circumferential and stringer lines on the blocks) each flanked by
 fastener rows held at a constant pitch, so density stays physically consistent however long a seam runs;
@@ -22,10 +23,23 @@ sheet, fine grain the studio lights pick up once they rake across, oil running a
 along Z, broad blotchy oil staining aft of the machinery bays, damp grime held in recesses, and heat bloom
 around the nozzle axes. Effects sample a ship-space `aShip` vertex attribute rather than object space, so
 weathering stays put on a part that animates and lines up continuously across part boundaries.
-**Budget.** 67,642 triangles; 18 materials — the seven original PBR slots (HullCeramic,
-UndersideSlate, MarkingAmber, MachinedAlloy, PaintedFastener, CanopyGlass, ExhaustGlow), eight
-stencil slots (one per sticker image), two navigation-lens slots and FanAlloy. Markings are material
-zones plus decal patches.
+**Budget.** 9,894 triangles at the 10k landing (see **Reduction** below); 17 of the 18 material slots
+in use — the seven original PBR slots minus PaintedFastener, whose fastener population now lives only in
+the skin maps — plus eight stencil slots (one per sticker image), two navigation-lens slots and FanAlloy.
+Markings are material zones plus decal patches.
+
+**Reduction.** The first build was 67,642 triangles. A review asked for 10k without losing the ship; the
+measurement said no — at moderate density the structural skins, the named gun pods and the fans alone are
+~14k triangles, and an aggressive pass floors near 15–16k with every named part intact. The user chose
+≤10k anyway, accepting a clean airframe. Two passes landed it at 9,894: an identity pass to 24,382 (rivet
+relief gone — the skin maps carry the rows and panel seams as texture; lofts de-tessellated), then the
+landing itself, which deleted the detail programs outright — the whole surface layer described in
+**Surface detail** above: greebles, panel networks, hardware runs, nozzle gear, splitter vanes, service
+panels, gills and the fin/flank/winglet stripes — and coarsened the structural lofts a second time. What
+survives: hull, wings, control surfaces, canopy, nacelles, intakes with ducts and 26-blade fans, gun pods
+with bores, exhausts with throat/core/plume/shock, fins and winglets, the wing chevrons and stencil sets,
+nav and tail lamps. The deleted programs are in git history. Against the first build the whole-ship views
+move 0.5–3.5% of pixels and the intake close-up 13.2% — that close-up is the accepted cost.
 
 **Navigation lights.** Red to port, green to starboard, flashing on one shared circuit so the pair
 strikes together — which way round they go is the convention, not a palette choice, and it is the
@@ -177,7 +191,7 @@ quarter turn. Patch aspect is matched to the source image, or the letters squash
 is blocked as cross-origin — so double-clicking the HTML requested twenty-odd maps, failed every
 one, and spammed CORS errors while the hull quietly rendered bare. The texture layer is now
 switched off up front on `file:` rather than failing per map, so the page still loads and still
-reads as a ship (67,642 tris, zero console errors) instead of half-working. The count is the same
+reads as a ship (9,894 tris, zero console errors) instead of half-working. The count is the same
 over http — the texture layer is a set of maps, not geometry. Textures total 4.5 MB across 27
 files; provenance and licences are in `textures/SOURCES.md`, including the seven downloaded
 sets that were inspected, rejected for looking synthetic, and deleted.

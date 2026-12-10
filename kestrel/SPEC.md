@@ -15,9 +15,12 @@ two geometry rules that keep it that way.
 ## Boundary
 
 Inside `buildEngine()`: the block's nose ring, the intake assembly that fills the hole an opened nose
-leaves, and nothing else. Out of scope, by decision: the **dorsal intake slot** on top of each block
-and its splitter vanes, which are decal mouths on solid geometry and read flat-black in the same way
-but are a different fault; and the warm cast `MachinedAlloy` picks up from the PMREM softbox.
+leaves, and nothing else. Out of scope, by decision: the **dorsal intake slot** on top of each block, a
+decal mouth on solid geometry that reads flat-black in the same way but is a different fault; and the
+warm cast `MachinedAlloy` picks up from the PMREM softbox. The **splitter vanes** that stood on each
+mouth's upper skin were removed at the 10k landing: they existed to break up a flat black mouth seen
+from above, and with the duct and fan in place the mouth reads as a duct. The dorsal slot decal stays,
+thinned.
 
 ## Invariants
 

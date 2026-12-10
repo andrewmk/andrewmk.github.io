@@ -153,7 +153,7 @@ node tools/export.mjs --help
 
 Writes `export/kestrel.glb` and prints what went in: mesh count, triangle total, island count,
 density, which slots baked and which were dropped. Those counts are the check that the mesh layer
-did not change under the exporter — the ship is 66,406 triangles today, and a run that reports
+did not change under the exporter — the ship is 9,438 triangles today, and a run that reports
 something else has found something.
 
 Playwright resolves the same way `shot.mjs` resolves it:
