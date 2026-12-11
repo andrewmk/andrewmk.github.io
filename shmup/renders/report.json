@@ -1,0 +1,420 @@
+{
+  "takenAt": "2026-12-11T07:08:00.236Z",
+  "url": "http://127.0.0.1:36701/shmup.html",
+  "playwright": "/home/andrew/thinkrail/node_modules/.bun/playwright@1.61.0/node_modules/playwright",
+  "gl": {
+    "vendor": "Google Inc. (NVIDIA)",
+    "renderer": "ANGLE (NVIDIA, Vulkan 1.4.351 (NVIDIA NVIDIA GeForce RTX 5060 Ti (0x00002D04)), NVIDIA)"
+  },
+  "angle": "vulkan",
+  "viewport": {
+    "width": 1280,
+    "height": 800
+  },
+  "results": [
+    {
+      "name": "boots with the ship resolved",
+      "ok": true,
+      "detail": "shipNodes=1"
+    },
+    {
+      "name": "title phase",
+      "ok": true,
+      "detail": "phase=title"
+    },
+    {
+      "name": "no audio failed to load",
+      "ok": true,
+      "detail": "all present"
+    },
+    {
+      "name": "run started",
+      "ok": true,
+      "detail": "phase=playing"
+    },
+    {
+      "name": "player shots are being produced",
+      "ok": true,
+      "detail": "playerShots=10"
+    },
+    {
+      "name": "enemies arrived",
+      "ok": true,
+      "detail": "enemies=9 turrets=2"
+    },
+    {
+      "name": "hostiles are shooting",
+      "ok": true,
+      "detail": "a shot was observed"
+    },
+    {
+      "name": "field is populated",
+      "ok": true,
+      "detail": "pickups=2"
+    },
+    {
+      "name": "the cannons kill a hostile lined up ahead",
+      "ok": true,
+      "detail": "score 0 -> 100 | {\"phase\":\"playing\",\"z\":21.3,\"x\":0,\"enemies\":4,\"fired\":33,\"viewH\":54.6}"
+    },
+    {
+      "name": "thrust climbs the ship up the screen",
+      "ok": true,
+      "detail": "z 21.28 -> -5.62 while thrusting"
+    },
+    {
+      "name": "releasing thrust sinks the ship back",
+      "ok": true,
+      "detail": "z -5.62 -> 21.28 after release"
+    },
+    {
+      "name": "the ship settles back onto the floor",
+      "ok": true,
+      "detail": "started at 21.28, sank back to 21.28"
+    },
+    {
+      "name": "the ship cannot climb past the ceiling",
+      "ok": true,
+      "detail": "held at z=-9.09, ceiling is -9.09"
+    },
+    {
+      "name": "the engine gets louder under thrust",
+      "ok": true,
+      "detail": "gain 0.05000246316194534 -> 0.26997867226600647"
+    },
+    {
+      "name": "the cannons hold fire when the key is released",
+      "ok": true,
+      "detail": "shots 4 -> 4 with no key held"
+    },
+    {
+      "name": "autofire fires with nothing held",
+      "ok": true,
+      "detail": "shots 4 -> 10"
+    },
+    {
+      "name": "the autofire toggle reports its state",
+      "ok": true,
+      "detail": "aria-pressed=true"
+    },
+    {
+      "name": "the autofire choice is remembered",
+      "ok": true,
+      "detail": "localStorage=1"
+    },
+    {
+      "name": "the aim check has exactly the two turrets it placed",
+      "ok": true,
+      "detail": "found 2"
+    },
+    {
+      "name": "a turret inside half the screen width tracks the ship",
+      "ok": true,
+      "detail": "spin=1.36 at 26.2 units, side=43.6"
+    },
+    {
+      "name": "a turret beyond half the screen width holds its bearing",
+      "ok": true,
+      "detail": "spin=0.00 at 65.5 units"
+    },
+    {
+      "name": "a real keypress climbs the ship",
+      "ok": true,
+      "detail": "z 21.28 -> -0.73 while ArrowUp is down"
+    },
+    {
+      "name": "thrust is over the instant the key is released",
+      "ok": true,
+      "detail": "thrust=false 120ms after ArrowUp came up"
+    },
+    {
+      "name": "the ship drifts back down once the key is released",
+      "ok": true,
+      "detail": "started at 21.28, back to 21.28"
+    },
+    {
+      "name": "the music button silences the music",
+      "ok": true,
+      "detail": "true -> false"
+    },
+    {
+      "name": "the music button reports its state",
+      "ok": true,
+      "detail": "\"♪ MUSIC\" -> \"♪ OFF\", aria-pressed=false"
+    },
+    {
+      "name": "the music choice is remembered",
+      "ok": true,
+      "detail": "localStorage=0"
+    },
+    {
+      "name": "the music button turns it back on",
+      "ok": true,
+      "detail": "back to true"
+    },
+    {
+      "name": "the engine sound is running during play",
+      "ok": true,
+      "detail": "engineActive=true while playing"
+    },
+    {
+      "name": "pause holds the field still",
+      "ok": true,
+      "detail": "phase=paused score 400 -> 400"
+    },
+    {
+      "name": "the engine sound stops when the game is paused",
+      "ok": true,
+      "detail": "engineActive=false while paused"
+    },
+    {
+      "name": "resume returns to play",
+      "ok": true,
+      "detail": "phase=playing"
+    },
+    {
+      "name": "the engine sound comes back on resume",
+      "ok": true,
+      "detail": "engineActive=true after resume"
+    },
+    {
+      "name": "a fresh run is playable after a long one",
+      "ok": true,
+      "detail": "phase=playing shield=100/100"
+    },
+    {
+      "name": "a pickup raises the weapon level",
+      "ok": true,
+      "detail": "weapon 1 -> 2"
+    },
+    {
+      "name": "a pickup adds shield",
+      "ok": true,
+      "detail": "shield 40 -> 73"
+    },
+    {
+      "name": "bomb spent a bomb",
+      "ok": true,
+      "detail": "bombs 3 -> 2"
+    },
+    {
+      "name": "an absorbed hit costs shield only",
+      "ok": true,
+      "detail": "weapon 2->2, shield 100->89, phase=playing"
+    },
+    {
+      "name": "nine hits empty the shield and end the run",
+      "ok": true,
+      "detail": "9 hits at 11.11 each -> phase=over shield=0"
+    },
+    {
+      "name": "death is a big blast: the hull is gone and the screen quakes",
+      "ok": true,
+      "detail": "phase=over shipHidden=true quake=4.64"
+    },
+    {
+      "name": "the death plays the mega blast alone — shield break is death, not a layer under it",
+      "ok": true,
+      "detail": "click, powerup, powerup, bomb, shield, shield, death, death"
+    },
+    {
+      "name": "the death sound is its own, much longer asset than the shield hit",
+      "ok": true,
+      "detail": "death=6.02s shield=0.97s"
+    },
+    {
+      "name": "the game-over panel waits for the blast to play",
+      "ok": true,
+      "detail": "the panel was already up on the fatal hit"
+    },
+    {
+      "name": "the run ends when the shield goes",
+      "ok": true,
+      "detail": "phase=over"
+    },
+    {
+      "name": "the best score was recorded",
+      "ok": true,
+      "detail": "best=1120 score=0"
+    },
+    {
+      "name": "the music toggle is reachable at game over",
+      "ok": true,
+      "detail": "the click landed through the overlay"
+    },
+    {
+      "name": "a new run starts clean",
+      "ok": true,
+      "detail": "phase=playing shield=100/100 wave=1"
+    },
+    {
+      "name": "draw calls are sane",
+      "ok": true,
+      "detail": "drawCalls=135"
+    }
+  ],
+  "errors": [],
+  "warnings": [],
+  "title": {
+    "phase": "title",
+    "score": 0,
+    "best": 0,
+    "weapon": 1,
+    "bombs": 3,
+    "shield": 100,
+    "shieldMax": 100,
+    "wave": 1,
+    "unit": 4.9599996852874755,
+    "fps": 60,
+    "shotsFired": 0,
+    "thrust": false,
+    "viewW": 87.29599446105958,
+    "viewH": 54.55999653816223,
+    "enemies": 0,
+    "turrets": 0,
+    "playerX": 2.26,
+    "playerZ": 21.28,
+    "pickups": 0,
+    "playerShots": 0,
+    "enemyShots": 0,
+    "shipNodes": 1,
+    "audioFailed": [],
+    "drawCalls": 112,
+    "triangles": 10935
+  },
+  "mid": {
+    "phase": "playing",
+    "score": 7100,
+    "best": 0,
+    "weapon": 3,
+    "bombs": 3,
+    "shield": 78,
+    "shieldMax": 100,
+    "wave": 3,
+    "unit": 4.9599996852874755,
+    "fps": 60,
+    "shotsFired": 526,
+    "thrust": false,
+    "viewW": 87.29599446105958,
+    "viewH": 54.55999653816223,
+    "enemies": 9,
+    "turrets": 2,
+    "playerX": 19.96,
+    "playerZ": 21.28,
+    "pickups": 2,
+    "playerShots": 81,
+    "enemyShots": 24,
+    "shipNodes": 1,
+    "audioFailed": [],
+    "drawCalls": 158,
+    "triangles": 58454
+  },
+  "afterBomb": {
+    "phase": "playing",
+    "score": 1120,
+    "best": 0,
+    "weapon": 2,
+    "bombs": 2,
+    "shield": 100,
+    "shieldMax": 100,
+    "wave": 1,
+    "unit": 4.9599996852874755,
+    "fps": 60,
+    "shotsFired": 0,
+    "thrust": false,
+    "viewW": 87.29599446105958,
+    "viewH": 54.55999653816223,
+    "enemies": 0,
+    "turrets": 1,
+    "playerX": 0,
+    "playerZ": 21.28,
+    "pickups": 0,
+    "playerShots": 0,
+    "enemyShots": 0,
+    "shipNodes": 1,
+    "audioFailed": [],
+    "drawCalls": 138,
+    "triangles": 13479
+  },
+  "afterHit": {
+    "phase": "playing",
+    "score": 1120,
+    "best": 0,
+    "weapon": 2,
+    "bombs": 2,
+    "shield": 89,
+    "shieldMax": 100,
+    "wave": 1,
+    "unit": 4.9599996852874755,
+    "fps": 60,
+    "shotsFired": 0,
+    "thrust": false,
+    "viewW": 87.29599446105958,
+    "viewH": 54.55999653816223,
+    "enemies": 0,
+    "turrets": 1,
+    "playerX": 0,
+    "playerZ": 21.28,
+    "pickups": 0,
+    "playerShots": 0,
+    "enemyShots": 0,
+    "shipNodes": 1,
+    "audioFailed": [],
+    "drawCalls": 130,
+    "triangles": 12347
+  },
+  "over": {
+    "phase": "over",
+    "score": 0,
+    "best": 1120,
+    "weapon": 1,
+    "bombs": 3,
+    "shield": 0,
+    "shieldMax": 100,
+    "wave": 1,
+    "unit": 4.9599996852874755,
+    "fps": 60,
+    "shotsFired": 0,
+    "thrust": false,
+    "viewW": 87.29599446105958,
+    "viewH": 54.55999653816223,
+    "enemies": 0,
+    "turrets": 9,
+    "playerX": 0,
+    "playerZ": 21.28,
+    "pickups": 0,
+    "playerShots": 0,
+    "enemyShots": 0,
+    "shipNodes": 1,
+    "audioFailed": [],
+    "drawCalls": 39,
+    "triangles": 1768
+  },
+  "final": {
+    "phase": "playing",
+    "score": 0,
+    "best": 1120,
+    "weapon": 1,
+    "bombs": 3,
+    "shield": 100,
+    "shieldMax": 100,
+    "wave": 1,
+    "unit": 4.9599996852874755,
+    "fps": 60,
+    "shotsFired": 0,
+    "thrust": false,
+    "viewW": 87.29599446105958,
+    "viewH": 54.55999653816223,
+    "enemies": 0,
+    "turrets": 9,
+    "playerX": 0,
+    "playerZ": 21.28,
+    "pickups": 0,
+    "playerShots": 0,
+    "enemyShots": 0,
+    "shipNodes": 1,
+    "audioFailed": [],
+    "drawCalls": 135,
+    "triangles": 12531
+  }
+}
